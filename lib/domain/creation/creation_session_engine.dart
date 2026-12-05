@@ -67,8 +67,19 @@ class CreationSessionEngine {
     r'[\s\u3000：:·、，,。.\-–—…「」『』《》""' "'" r'（）()【】\[\]!！?？]',
   );
 
+  static final RegExp _ordinalPrefixRe = RegExp(
+    r'^(?:第[0-9零一二三四五六七八九十百千万]+[卷章回节篇集部]|卷[0-9零一二三四五六七八九十百千万]+|\d+)[\s:：·、.\-–—]*',
+  );
+
   static String stripNameDecoration(String name) =>
       name.toLowerCase().replaceAll(_decorationRe, '');
+
+  /// 剥离前导「第N章 / 第N卷 / 12.」序号前缀（仅当剥离后仍有有效标题文本时生效）
+  static String stripOrdinalPrefix(String raw) {
+    final trimmed = raw.trim();
+    final stripped = trimmed.replaceFirst(_ordinalPrefixRe, '').trim();
+    return stripNameDecoration(stripped).isNotEmpty ? stripped : trimmed;
+  }
 
   /// 归一化精确匹配优先，退化为唯一包含匹配（多命中视为歧义跳过，宁缺勿错）
   static int? fuzzyMatchIndex(List<String> names, String target) {
@@ -86,10 +97,35 @@ class CreationSessionEngine {
     return hits.length == 1 ? hits.first : null;
   }
 
+  /// 带序号前缀剥离容错的匹配（防止模型把「碎裂的规则」写成「第3章 碎裂的规则」导致丢章）
+  static int? _fuzzyMatchWithOrdinalFallback(List<String> names, String target) {
+    final direct = fuzzyMatchIndex(names, target);
+    if (direct != null) return direct;
+    final strippedTarget = stripOrdinalPrefix(target);
+    final strippedNames = [for (final n in names) stripOrdinalPrefix(n)];
+    return fuzzyMatchIndex(strippedNames, strippedTarget);
+  }
+
+  /// 角色落库时判断是否默认常驻上下文：核心主角默认常驻，常驻/单元配角与反派按需经 Lorebook 触发
+  static bool isCoreCharacterRole(String? role, {required int index}) {
+    final r = (role ?? '').trim().toLowerCase();
+    if (r.isEmpty) return index < 4;
+    const secondaryMarkers = ['配角', '反派', '次要', '单元', '势力', '盟友', '路人', '龙套'];
+    for (final m in secondaryMarkers) {
+      if (r.contains(m)) return false;
+    }
+    const coreMarkers = ['主角', '男主', '女主', '核心'];
+    for (final m in coreMarkers) {
+      if (r.contains(m)) return true;
+    }
+    return index < 4;
+  }
+
   CreationSettleOutcome settle({
     required CreationStreamKind kind,
     required String raw,
     int chapterNameTargetIndex = -1,
+    List<String> expectedTargets = const [],
   }) {
     if (state.phase == CreationPhase.confirmed) {
       return CreationSettleOutcome(state: state, error: '作品已创建，生成结果已忽略');
@@ -106,12 +142,18 @@ class CreationSessionEngine {
       CreationStreamKind.structure => _settleStructure(raw),
       CreationStreamKind.foundation => _settleFoundation(raw),
       CreationStreamKind.revise => _settleRevise(raw),
-      CreationStreamKind.volumeBatch => _settleVolumeBatch(raw),
+      CreationStreamKind.volumeBatch => _settleVolumeBatch(
+        raw,
+        expectedTargets: expectedTargets,
+      ),
       CreationStreamKind.chapterNames => _settleChapterNames(
         raw,
         chapterNameTargetIndex,
       ),
-      CreationStreamKind.chapterBatch => _settleChapterBatch(raw),
+      CreationStreamKind.chapterBatch => _settleChapterBatch(
+        raw,
+        expectedTargets: expectedTargets,
+      ),
     };
   }
 
@@ -189,7 +231,10 @@ class CreationSessionEngine {
     );
   }
 
-  CreationSettleOutcome _settleVolumeBatch(String raw) {
+  CreationSettleOutcome _settleVolumeBatch(
+    String raw, {
+    List<String> expectedTargets = const [],
+  }) {
     final batch = LLMJSONParser.decodeList(raw, VolumeOutlinePatch.fromJson);
     if (batch == null) {
       return CreationSettleOutcome(
@@ -197,12 +242,25 @@ class CreationSessionEngine {
         error: '卷纲批次解析失败，可重新生成本批',
       );
     }
-    applyVolumeBatch(batch);
+    final res = applyVolumeBatch(batch, expectedTargets: expectedTargets);
+    if (res.applied == 0) {
+      return CreationSettleOutcome(
+        state: state,
+        error: '本批未能匹配到任何有效卷纲，请重试',
+      );
+    }
     state.phase = CreationPhase.outlining;
     final p = outlineProgress;
+    final charNote = res.addedCharacters > 0
+        ? '，并新增 ${res.addedCharacters} 位配角'
+        : '';
+    final shortNote =
+        (expectedTargets.isNotEmpty && res.applied < expectedTargets.length)
+        ? '（本批请求 ${expectedTargets.length} 卷、实收 ${res.applied} 卷，缺漏卷将在下一批自动补齐）'
+        : '';
     final msg = p.volumeDone >= p.volumeTotal
-        ? '卷纲已全部生成（${p.volumeDone}/${p.volumeTotal}），接下来可以分批生成章节细纲。'
-        : '已生成本批卷纲（进度 ${p.volumeDone}/${p.volumeTotal}）。';
+        ? '卷纲已全部生成（${p.volumeDone}/${p.volumeTotal}）$charNote，接下来可以分批生成章节细纲。'
+        : '已生成本批卷纲（进度 ${p.volumeDone}/${p.volumeTotal}）$charNote$shortNote。';
     return CreationSettleOutcome(
       state: state,
       message: msg,
@@ -239,7 +297,10 @@ class CreationSessionEngine {
     );
   }
 
-  CreationSettleOutcome _settleChapterBatch(String raw) {
+  CreationSettleOutcome _settleChapterBatch(
+    String raw, {
+    List<String> expectedTargets = const [],
+  }) {
     final batch = LLMJSONParser.decodeList(raw, BlueprintChapter.fromJson);
     if (batch == null) {
       return CreationSettleOutcome(
@@ -247,12 +308,25 @@ class CreationSessionEngine {
         error: '细纲批次解析失败，可重新生成本批',
       );
     }
-    applyChapterBatch(batch);
+    final res = applyChapterBatch(batch, expectedTargets: expectedTargets);
+    if (res.applied == 0) {
+      return CreationSettleOutcome(
+        state: state,
+        error: '本批未能匹配到任何有效细纲，请重试',
+      );
+    }
     state.phase = CreationPhase.outlining;
     final p = outlineProgress;
+    final charNote = res.addedCharacters > 0
+        ? '，并新增 ${res.addedCharacters} 位配角'
+        : '';
+    final shortNote =
+        (expectedTargets.isNotEmpty && res.applied < expectedTargets.length)
+        ? '（本批请求 ${expectedTargets.length} 章、实收 ${res.applied} 章，缺漏章将在下一批自动补齐）'
+        : '';
     final msg = p.outlineDone >= p.outlineTotal
-        ? '细纲已全部生成（${p.outlineDone}/${p.outlineTotal}）。点击「创建作品落库」开始写作吧！'
-        : '已生成本批细纲（进度 ${p.outlineDone}/${p.outlineTotal}）。';
+        ? '细纲已全部生成（${p.outlineDone}/${p.outlineTotal}）$charNote。点击「创建作品落库」开始写作吧！'
+        : '已生成本批细纲（进度 ${p.outlineDone}/${p.outlineTotal}）$charNote$shortNote。';
     return CreationSettleOutcome(
       state: state,
       message: msg,
@@ -260,17 +334,95 @@ class CreationSessionEngine {
     );
   }
 
-  void applyVolumeBatch(List<VolumeOutlinePatch> batch) {
+  int _mergeNewCharacters(
+    List<BlueprintCharacter>? incoming, {
+    required String addedInPhase,
+  }) {
     final bp = state.blueprint;
-    if (bp == null) return;
-    final names = [for (final v in bp.volumes) v.name ?? ''];
-    for (final item in batch) {
-      final name = item.name?.trim() ?? '';
-      final outline = item.outline?.trim() ?? '';
-      if (name.isEmpty || outline.isEmpty) continue;
-      final vIdx = fuzzyMatchIndex(names, name);
-      if (vIdx == null) continue;
-      final target = bp.volumes[vIdx];
+    if (bp == null || incoming == null || incoming.isEmpty) return 0;
+    final byNorm = <String, BlueprintCharacter>{};
+    for (final c in bp.characters) {
+      final norm = stripNameDecoration(c.name ?? '');
+      if (norm.isNotEmpty) byNorm[norm] = c;
+    }
+    var added = 0;
+    for (final rawChar in incoming) {
+      final name = rawChar.name?.trim() ?? '';
+      final norm = stripNameDecoration(name);
+      if (norm.isEmpty) continue;
+      final hit = byNorm[norm];
+      if (hit != null) {
+        if ((hit.role ?? '').trim().isEmpty &&
+            (rawChar.role ?? '').trim().isNotEmpty) {
+          hit.role = rawChar.role!.trim();
+        }
+        if ((hit.personality ?? '').trim().isEmpty &&
+            (rawChar.personality ?? '').trim().isNotEmpty) {
+          hit.personality = rawChar.personality!.trim();
+        }
+        if ((hit.goal ?? '').trim().isEmpty &&
+            (rawChar.goal ?? '').trim().isNotEmpty) {
+          hit.goal = rawChar.goal!.trim();
+        }
+        if ((hit.appearance ?? '').trim().isEmpty &&
+            (rawChar.appearance ?? '').trim().isNotEmpty) {
+          hit.appearance = rawChar.appearance!.trim();
+        }
+      } else {
+        final created = BlueprintCharacter(
+          name: name,
+          role: (rawChar.role ?? '').trim().isNotEmpty
+              ? rawChar.role!.trim()
+              : '配角',
+          appearance: rawChar.appearance?.trim(),
+          personality: rawChar.personality?.trim(),
+          goal: rawChar.goal?.trim(),
+          addedInPhase: addedInPhase,
+        );
+        bp.characters.add(created);
+        byNorm[norm] = created;
+        added++;
+      }
+    }
+    return added;
+  }
+
+  ({int applied, int addedCharacters}) applyVolumeBatch(
+    List<VolumeOutlinePatch> batch, {
+    List<String> expectedTargets = const [],
+  }) {
+    final bp = state.blueprint;
+    if (bp == null) return (applied: 0, addedCharacters: 0);
+
+    final unfilledIndices = [
+      for (var i = 0; i < bp.volumes.length; i++)
+        if ((bp.volumes[i].outline ?? '').trim().isEmpty) i,
+    ];
+    final targetSlots = <int>[];
+    if (expectedTargets.isNotEmpty) {
+      final pool = [...unfilledIndices];
+      for (final t in expectedTargets) {
+        if (pool.isEmpty) break;
+        final hit = _fuzzyMatchWithOrdinalFallback(
+          [for (final idx in pool) bp.volumes[idx].name ?? '第${idx + 1}卷'],
+          t,
+        );
+        if (hit != null) {
+          targetSlots.add(pool.removeAt(hit));
+        }
+      }
+    }
+
+    var applied = 0;
+    var addedCharacters = 0;
+    final available = targetSlots.isNotEmpty
+        ? [...targetSlots]
+        : (expectedTargets.isEmpty
+              ? [for (var i = 0; i < bp.volumes.length; i++) i]
+              : <int>[]);
+    final unmatched = <VolumeOutlinePatch>[];
+
+    void applyToVolume(BlueprintVolume target, VolumeOutlinePatch item) {
       target.outline = item.outline;
       final arc = item.emotionArc
           ?.map((e) => e.trim())
@@ -283,34 +435,95 @@ class CreationSessionEngine {
       if (item.infoGap != null && !item.infoGap!.isEmpty) {
         target.infoGap = item.infoGap;
       }
+      if (item.newCharacters != null && item.newCharacters!.isNotEmpty) {
+        target.newCharacters = item.newCharacters;
+        addedCharacters += _mergeNewCharacters(
+          item.newCharacters,
+          addedInPhase: 'volumeBatch',
+        );
+      }
+      applied++;
     }
-  }
 
-  void applyChapterBatch(List<BlueprintChapter> batch) {
-    final bp = state.blueprint;
-    if (bp == null) return;
-    final flat = <({int v, int c, String title})>[];
-    for (var v = 0; v < bp.volumes.length; v++) {
-      for (var c = 0; c < bp.volumes[v].chapters.length; c++) {
-        flat.add((v: v, c: c, title: bp.volumes[v].chapters[c].title ?? ''));
+    // Pass 1: 名称精准/去序号前缀匹配
+    for (final item in batch) {
+      final name = item.name?.trim() ?? '';
+      final outline = item.outline?.trim() ?? '';
+      if (outline.isEmpty) continue;
+      if (available.isEmpty) break;
+      final hitIdx = name.isNotEmpty
+          ? _fuzzyMatchWithOrdinalFallback(
+              [for (final idx in available) bp.volumes[idx].name ?? ''],
+              name,
+            )
+          : null;
+      if (hitIdx != null) {
+        final volIdx = available.removeAt(hitIdx);
+        applyToVolume(bp.volumes[volIdx], item);
+      } else {
+        unmatched.add(item);
       }
     }
-    final available = [
-      for (var i = 0; i < flat.length; i++) (offset: i, title: flat[i].title),
-    ];
 
-    for (final item in batch) {
-      final title = item.title?.trim() ?? '';
-      final outline = item.detailedOutline?.trim() ?? '';
-      if (title.isEmpty || outline.isEmpty) continue;
-      final hitIdx = fuzzyMatchIndex(
-        [for (final a in available) a.title],
-        title,
-      );
-      if (hitIdx == null) continue;
-      final entry = available.removeAt(hitIdx);
-      final target = flat[entry.offset];
-      final ch = bp.volumes[target.v].chapters[target.c];
+    // Pass 2: 仅当存在明确待填目标时按位置兜底（避免模型改写卷名导致静默丢卷）
+    if (expectedTargets.isNotEmpty && unmatched.isNotEmpty) {
+      for (final item in unmatched) {
+        if (available.isEmpty) break;
+        final volIdx = available.removeAt(0);
+        applyToVolume(bp.volumes[volIdx], item);
+      }
+    }
+
+    return (applied: applied, addedCharacters: addedCharacters);
+  }
+
+  ({int applied, int addedCharacters}) applyChapterBatch(
+    List<BlueprintChapter> batch, {
+    List<String> expectedTargets = const [],
+  }) {
+    final bp = state.blueprint;
+    if (bp == null) return (applied: 0, addedCharacters: 0);
+    final flat = <({int v, int c, String title, bool isEmpty})>[];
+    for (var v = 0; v < bp.volumes.length; v++) {
+      for (var c = 0; c < bp.volumes[v].chapters.length; c++) {
+        final ch = bp.volumes[v].chapters[c];
+        flat.add((
+          v: v,
+          c: c,
+          title: ch.title ?? '',
+          isEmpty: (ch.detailedOutline ?? '').trim().isEmpty,
+        ));
+      }
+    }
+
+    final targetOffsets = <int>[];
+    if (expectedTargets.isNotEmpty) {
+      final unfilledPool = [
+        for (var i = 0; i < flat.length; i++)
+          if (flat[i].isEmpty) i,
+      ];
+      for (final t in expectedTargets) {
+        if (unfilledPool.isEmpty) break;
+        final hit = _fuzzyMatchWithOrdinalFallback(
+          [for (final off in unfilledPool) flat[off].title],
+          t,
+        );
+        if (hit != null) {
+          targetOffsets.add(unfilledPool.removeAt(hit));
+        }
+      }
+    }
+
+    var applied = 0;
+    var addedCharacters = 0;
+    final available = targetOffsets.isNotEmpty
+        ? [...targetOffsets]
+        : (expectedTargets.isEmpty
+              ? [for (var i = 0; i < flat.length; i++) i]
+              : <int>[]);
+    final unmatched = <BlueprintChapter>[];
+
+    void applyToChapter(BlueprintChapter ch, BlueprintChapter item) {
       ch.detailedOutline = item.detailedOutline;
       if (item.sceneCards != null && item.sceneCards!.isNotEmpty) {
         ch.sceneCards = item.sceneCards!.where((c) => !c.isEmpty).toList();
@@ -319,7 +532,48 @@ class CreationSessionEngine {
           .where((f) => (f.title ?? '').trim().isNotEmpty)
           .toList();
       if (fs.isNotEmpty) ch.foreshadowings = fs;
+      if (item.newCharacters != null && item.newCharacters!.isNotEmpty) {
+        ch.newCharacters = item.newCharacters;
+        addedCharacters += _mergeNewCharacters(
+          item.newCharacters,
+          addedInPhase: 'chapterBatch',
+        );
+      }
+      applied++;
     }
+
+    // Pass 1: 名称/去序号前缀匹配（同名章逐条消耗防重复）
+    for (final item in batch) {
+      final title = item.title?.trim() ?? '';
+      final outline = item.detailedOutline?.trim() ?? '';
+      if (outline.isEmpty) continue;
+      if (available.isEmpty) break;
+      final hitIdx = title.isNotEmpty
+          ? _fuzzyMatchWithOrdinalFallback(
+              [for (final off in available) flat[off].title],
+              title,
+            )
+          : null;
+      if (hitIdx != null) {
+        final offset = available.removeAt(hitIdx);
+        final target = flat[offset];
+        applyToChapter(bp.volumes[target.v].chapters[target.c], item);
+      } else {
+        unmatched.add(item);
+      }
+    }
+
+    // Pass 2: 若请求指定了本批目标且部分章节标题被模型轻微改写导致 Pass 1 未命中，按序号兜底写入（保留原章名）
+    if (expectedTargets.isNotEmpty && unmatched.isNotEmpty) {
+      for (final item in unmatched) {
+        if (available.isEmpty) break;
+        final offset = available.removeAt(0);
+        final target = flat[offset];
+        applyToChapter(bp.volumes[target.v].chapters[target.c], item);
+      }
+    }
+
+    return (applied: applied, addedCharacters: addedCharacters);
   }
 
   OutlineProgress get outlineProgress {
@@ -450,8 +704,14 @@ class CreationSessionEngine {
     return lines.join('\n\n');
   }
 
-  /// KV Cache 友好的分批生成静态前缀（书名、梗概、文风、思路、角色、全卷结构、前情锚点、原作窗口）
-  String staticBatchContext({String? sourceWindow}) {
+  /// KV Cache 友好的分批生成静态前缀（书名、梗概、文风、思路、角色、世界观、全卷结构、可选全量卷纲、前情锚点、原作窗口）
+  /// - [includeFullVolumeOutlines]：在细纲阶段将已定稿的全部卷纲固锁在 `system` 前缀，既免除 80 字截断，又让多批细纲复用同一个系统前缀缓存；
+  /// - [excludeAddedInPhase]：排除本阶段刚动态新增的配角，防止批次中途改写 `system` 破坏前缀缓存命中（动态新增配角会跟在已完成项末尾随 `user` 追加）。
+  String staticBatchContext({
+    String? sourceWindow,
+    bool includeFullVolumeOutlines = false,
+    String? excludeAddedInPhase,
+  }) {
     final bp = state.blueprint;
     if (bp == null) return '';
     final lines = <String>[];
@@ -470,11 +730,41 @@ class CreationSessionEngine {
     if (state.isExpansion && state.existingBookAnchor.trim().isNotEmpty) {
       lines.add(state.existingBookAnchor.trim());
     }
-    final chars = bp.characters
-        .where((c) => (c.name ?? '').trim().isNotEmpty)
-        .map((c) => '${c.name!.trim()}（${c.role ?? '角色'}）')
-        .toList();
-    if (chars.isNotEmpty) lines.add('【角色】${chars.join('、')}');
+    final charLines = <String>[];
+    for (final c in bp.characters) {
+      final name = c.name?.trim() ?? '';
+      if (name.isEmpty) continue;
+      if (excludeAddedInPhase != null &&
+          c.addedInPhase == excludeAddedInPhase) {
+        continue;
+      }
+      final details = <String>[
+        if ((c.personality ?? '').trim().isNotEmpty) c.personality!.trim(),
+        if ((c.goal ?? '').trim().isNotEmpty) '目标：${c.goal!.trim()}',
+      ];
+      charLines.add(
+        details.isEmpty
+            ? '- $name（${c.role ?? '角色'}）'
+            : '- $name（${c.role ?? '角色'}｜${details.join('；')}）',
+      );
+    }
+    if (charLines.isNotEmpty) {
+      lines.add('【角色】\n${charLines.join('\n')}');
+    }
+    final worldLines = <String>[];
+    for (final w in bp.worldbuilding) {
+      final name = w.name?.trim() ?? '';
+      if (name.isEmpty) continue;
+      final content = (w.content ?? '').trim();
+      worldLines.add(
+        content.isEmpty
+            ? '- [${w.category ?? '设定'}] $name'
+            : '- [${w.category ?? '设定'}] $name：$content',
+      );
+    }
+    if (worldLines.isNotEmpty) {
+      lines.add('【世界观设定】\n${worldLines.join('\n')}');
+    }
     if (sourceWindow != null && sourceWindow.trim().isNotEmpty) {
       lines.add('【原作时间窗】\n${sourceWindow.trim()}');
     }
@@ -495,55 +785,176 @@ class CreationSessionEngine {
     if (structure.isNotEmpty) {
       lines.add('【本次规划卷章结构】\n${structure.join('\n')}');
     }
-    return lines.join('\n\n');
-  }
-
-  /// 分批卷纲生成动态上下文（放在 user 消息中，保持 system KV Prefix 不变）
-  String dynamicVolumeBatchContext(List<String> targets) {
-    final bp = state.blueprint;
-    if (bp == null) return '';
-    final lines = <String>[];
-    if (targets.isNotEmpty) {
-      lines.add('【本批优先生成卷】${targets.join('、')}');
-    }
-    for (final v in bp.volumes) {
-      if ((v.outline ?? '').trim().isNotEmpty) {
-        lines.add('【${v.name ?? '卷'}·已生成卷纲】${v.outline}');
+    if (includeFullVolumeOutlines) {
+      final volOutlines = <String>[];
+      for (var i = 0; i < bp.volumes.length; i++) {
+        final v = bp.volumes[i];
+        final outline = (v.outline ?? '').trim();
+        if (outline.isEmpty) continue;
+        volOutlines.add(_formatFullVolumeEntry(v, index: i));
+      }
+      if (volOutlines.isNotEmpty) {
+        lines.add('【全书完整卷纲（全量）】\n${volOutlines.join('\n\n')}');
       }
     }
     return lines.join('\n\n');
   }
 
-  /// 分批细纲生成动态上下文（放在 user 消息中，保持 system KV Prefix 不变）
-  String dynamicChapterBatchContext(List<String> targets) {
+  static String _formatFullVolumeEntry(
+    BlueprintVolume v, {
+    required int index,
+  }) {
+    final vName = (v.name ?? '').trim().isNotEmpty ? v.name!.trim() : '第${index + 1}卷';
+    final buf = StringBuffer('■ $vName：${(v.outline ?? '').trim()}');
+    if (v.emotionArc != null && v.emotionArc!.isNotEmpty) {
+      buf.write('\n  情绪弧线：${v.emotionArc!.join(' → ')}');
+    }
+    if (v.conflictLadder != null && v.conflictLadder!.isNotEmpty) {
+      final rungs = v.conflictLadder!
+          .map((r) => '${r.obstacle}→${r.turningPoint ?? ''}')
+          .join('；');
+      buf.write('\n  冲突阶梯：$rungs');
+    }
+    if (v.infoGap != null && !v.infoGap!.isEmpty) {
+      buf.write('\n  信息差：${v.infoGap!.start} ⇒ ${v.infoGap!.end}');
+    }
+    if (v.newCharacters != null && v.newCharacters!.isNotEmpty) {
+      final added = v.newCharacters!
+          .where((c) => (c.name ?? '').trim().isNotEmpty)
+          .map((c) => '${c.name!.trim()}(${c.role ?? '配角'})')
+          .join('、');
+      if (added.isNotEmpty) buf.write('\n  本卷新增配角：$added');
+    }
+    return buf.toString();
+  }
+
+  static String _formatFullChapterEntry({
+    required String volumeName,
+    required BlueprintChapter ch,
+  }) {
+    final buf = StringBuffer(
+      '- [$volumeName] ${ch.title ?? ''}：${(ch.detailedOutline ?? '').trim()}',
+    );
+    final cards = ch.sceneCards;
+    if (cards != null && cards.isNotEmpty) {
+      final cardStr = cards
+          .map((c) => '目标=${c.goal}｜阻力=${c.obstacle}｜钩子=${c.hook}')
+          .join(' / ');
+      buf.write('\n  场景卡：$cardStr');
+    }
+    final fs = ch.foreshadowings;
+    if (fs != null && fs.isNotEmpty) {
+      final fsStr = fs
+          .where((f) => (f.title ?? '').trim().isNotEmpty)
+          .map(
+            (f) =>
+                '${f.title!.trim()}${(f.revealIn ?? '').trim().isNotEmpty ? '→《${f.revealIn!.trim()}》' : ''}',
+          )
+          .join('；');
+      if (fsStr.isNotEmpty) buf.write('\n  埋设伏笔：$fsStr');
+    }
+    final nc = ch.newCharacters;
+    if (nc != null && nc.isNotEmpty) {
+      final ncStr = nc
+          .where((c) => (c.name ?? '').trim().isNotEmpty)
+          .map(
+            (c) =>
+                '${c.name!.trim()}(${c.role ?? '配角'}${(c.personality ?? '').trim().isNotEmpty ? '·${c.personality!.trim()}' : ''})',
+          )
+          .join('、');
+      if (ncStr.isNotEmpty) buf.write('\n  本批新配角：$ncStr');
+    }
+    return buf.toString();
+  }
+
+  /// 按块对齐的「前缀稳定」历史拼接：
+  /// - 正常体量（总字数 ≤ maxHistoryChars）下保留 100% 全部历史条目，且以固定标题置于 `user` 消息最顶部，
+  ///   保证第 N+1 批 `user` 消息的前半段与第 N 批 100% 字节一致（追加式增量最大化命中 KV 前缀缓存）；
+  /// - 超长时按 [blockSize] 条为单位从最早期整块裁剪，避免每章都滑动丢弃造成整段缓存失效。
+  static String renderAppendOnlyHistoryBlock({
+    required String header,
+    required List<String> entries,
+    int maxChars = 80000,
+    int blockSize = 20,
+    String omittedUnit = '条',
+  }) {
+    if (entries.isEmpty) return '';
+    var start = 0;
+    var joined = entries.join('\n');
+    while (joined.length > maxChars && start + blockSize < entries.length) {
+      start += blockSize;
+      joined = entries.sublist(start).join('\n');
+    }
+    if (start == 0) {
+      return '$header\n$joined';
+    }
+    return '$header\n（已按序省略最早 $start $omittedUnit以适配上下文预算）\n$joined';
+  }
+
+  /// 分批卷纲生成动态上下文（放在 user 消息中，保持 system KV Prefix 与已生成卷纲前缀字节稳定）
+  String dynamicVolumeBatchContext(
+    List<String> targets, {
+    int maxHistoryChars = 60000,
+  }) {
     final bp = state.blueprint;
     if (bp == null) return '';
-    final lines = <String>[];
-
+    final entries = <String>[];
     for (var i = 0; i < bp.volumes.length; i++) {
       final v = bp.volumes[i];
-      if ((v.outline ?? '').isEmpty) continue;
-      final hit = v.chapters.any(
-        (c) => targets.contains(c.title?.trim() ?? ''),
-      );
-      if (hit) {
-        lines.add('【${v.name ?? '第${i + 1}卷'}·卷纲】${v.outline}');
-      } else {
-        final short = v.outline!.length > 80
-            ? v.outline!.substring(0, 80)
-            : v.outline!;
-        lines.add('【${v.name ?? '第${i + 1}卷'}】$short');
+      if ((v.outline ?? '').trim().isNotEmpty) {
+        entries.add(_formatFullVolumeEntry(v, index: i));
       }
     }
+    return renderAppendOnlyHistoryBlock(
+      header: '【已完成卷纲（全量按序，供前情承接与全书一致性对齐）】',
+      entries: entries,
+      maxChars: maxHistoryChars,
+      blockSize: 5,
+      omittedUnit: '卷',
+    );
+  }
 
-    final flat = [for (final v in bp.volumes) ...v.chapters];
-    final done = flat
-        .where((c) => (c.detailedOutline ?? '').trim().isNotEmpty)
-        .map((c) => '${c.title ?? ''}：${c.detailedOutline}')
-        .toList();
-    if (done.isNotEmpty) {
-      final recent = done.length > 5 ? done.sublist(done.length - 5) : done;
-      lines.add('【最近已生成细纲】\n${recent.join('\n')}');
+  /// 分批细纲生成动态上下文：
+  /// 1. 顶部（追加式前缀）：放入「此前全部已生成章细纲（全量按序，非最近5章截断）」，标题固定不含计数；
+  /// 2. 底部（本批尾缀）：放入需在本批揭晓的伏笔与后续章节列表；
+  /// 3. 全书完整卷纲已在细纲阶段由 `staticBatchContext(includeFullVolumeOutlines: true)` 固锁在 `system`。
+  String dynamicChapterBatchContext(
+    List<String> targets, {
+    int maxHistoryChars = 80000,
+  }) {
+    final bp = state.blueprint;
+    if (bp == null) return '';
+    final lines = <String>[];
+
+    final doneEntries = <String>[];
+    final flat = <BlueprintChapter>[];
+    for (var vIdx = 0; vIdx < bp.volumes.length; vIdx++) {
+      final v = bp.volumes[vIdx];
+      final vName = (v.name ?? '').trim().isNotEmpty
+          ? v.name!.trim()
+          : '第${vIdx + 1}卷';
+      for (final ch in v.chapters) {
+        flat.add(ch);
+        if ((ch.detailedOutline ?? '').trim().isNotEmpty) {
+          doneEntries.add(_formatFullChapterEntry(volumeName: vName, ch: ch));
+        }
+      }
+    }
+    if (doneEntries.isNotEmpty) {
+      lines.add(
+        renderAppendOnlyHistoryBlock(
+          header: '【已完成章细纲（全量按序，供前情承接与全书一致性对齐）】',
+          entries: doneEntries,
+          maxChars: maxHistoryChars,
+          blockSize: 20,
+          omittedUnit: '章',
+        ),
+      );
+    }
+
+    final reveals = pendingForeshadows(targets);
+    if (reveals.isNotEmpty) {
+      lines.add('【需在本批揭晓的伏笔】\n${reveals.join('\n')}');
     }
 
     final lastIdx = flat.lastIndexWhere(
@@ -558,11 +969,6 @@ class CreationSessionEngine {
       if (upcoming.isNotEmpty) {
         lines.add('【后续章节】\n${upcoming.join('\n')}');
       }
-    }
-
-    final reveals = pendingForeshadows(targets);
-    if (reveals.isNotEmpty) {
-      lines.add('【需在本批揭晓的伏笔】\n${reveals.join('\n')}');
     }
     return lines.join('\n\n');
   }
@@ -760,18 +1166,24 @@ class CreationSessionEngine {
         final item = blueprint.characters[i];
         final name = item.name?.trim() ?? '';
         if (name.isEmpty) continue;
+        final roleText = item.role?.trim();
         await db.upsertCharacter(
           CharactersCompanion.insert(
             id: uuid.v4(),
             novelId: novelId,
             name: name,
+            role: Value(
+              roleText != null && roleText.isNotEmpty ? roleText : null,
+            ),
             appearance: Value(item.appearance),
             personality: Value(item.personality),
             background: Value(
-              (item.role ?? '').isNotEmpty ? '书中定位：${item.role}' : null,
+              (roleText ?? '').isNotEmpty ? '书中定位：$roleText' : null,
             ),
             currentGoal: Value(item.goal),
-            isSceneRelevant: const Value(true),
+            isSceneRelevant: Value(
+              isCoreCharacterRole(roleText, index: i),
+            ),
             sortOrder: Value(i),
           ),
         );
@@ -940,11 +1352,13 @@ class CreationSessionEngine {
           ? 0
           : existingChars.map((c) => c.sortOrder).reduce(math.max) + 1;
 
-      for (final item in blueprint.characters) {
+      for (var i = 0; i < blueprint.characters.length; i++) {
+        final item = blueprint.characters[i];
         final name = item.name?.trim() ?? '';
         if (name.isEmpty) continue;
         final norm = stripNameDecoration(name);
         final hit = charByNorm[norm];
+        final roleText = item.role?.trim();
         if (hit != null) {
           final needApp =
               (hit.appearance ?? '').trim().isEmpty &&
@@ -952,17 +1366,21 @@ class CreationSessionEngine {
           final needPers =
               (hit.personality ?? '').trim().isEmpty &&
               (item.personality ?? '').trim().isNotEmpty;
+          final needRole =
+              (hit.role ?? '').trim().isEmpty &&
+              (roleText ?? '').isNotEmpty;
           final needBg =
               (hit.background ?? '').trim().isEmpty &&
-              (item.role ?? '').trim().isNotEmpty;
+              (roleText ?? '').isNotEmpty;
           final needGoal =
               (hit.currentGoal ?? '').trim().isEmpty &&
               (item.goal ?? '').trim().isNotEmpty;
-          if (needApp || needPers || needBg || needGoal) {
+          if (needApp || needPers || needRole || needBg || needGoal) {
             await (db.update(
               db.characters,
             )..where((t) => t.id.equals(hit.id))).write(
               CharactersCompanion(
+                role: needRole ? Value(roleText) : const Value.absent(),
                 appearance: needApp
                     ? Value(item.appearance!.trim())
                     : const Value.absent(),
@@ -970,7 +1388,7 @@ class CreationSessionEngine {
                     ? Value(item.personality!.trim())
                     : const Value.absent(),
                 background: needBg
-                    ? Value('书中定位：${item.role!.trim()}')
+                    ? Value('书中定位：$roleText')
                     : const Value.absent(),
                 currentGoal: needGoal
                     ? Value(item.goal!.trim())
@@ -984,13 +1402,18 @@ class CreationSessionEngine {
               id: uuid.v4(),
               novelId: novelId,
               name: name,
+              role: Value(
+                roleText != null && roleText.isNotEmpty ? roleText : null,
+              ),
               appearance: Value(item.appearance),
               personality: Value(item.personality),
               background: Value(
-                (item.role ?? '').isNotEmpty ? '书中定位：${item.role}' : null,
+                (roleText ?? '').isNotEmpty ? '书中定位：$roleText' : null,
               ),
               currentGoal: Value(item.goal),
-              isSceneRelevant: const Value(true),
+              isSceneRelevant: Value(
+                isCoreCharacterRole(roleText, index: nextCharOrder),
+              ),
               sortOrder: Value(nextCharOrder++),
             ),
           );

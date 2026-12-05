@@ -282,9 +282,11 @@ $draftContent''';
     final list = [
       for (var i = 0; i < targets.length; i++) '${i + 1}. ${targets[i]}',
     ].join('\n');
+    final targetSection =
+        '【本批待生成卷（共 ${targets.length} 卷，JSON 数组必须严格输出 ${targets.length} 条并按序一一对应，严禁缺漏）】\n$list';
     final user = context.trim().isEmpty
-        ? '【本批待生成卷】\n$list'
-        : '【本批上下文】\n$context\n\n【本批待生成卷】\n$list';
+        ? targetSection
+        : '${context.trim()}\n\n$targetSection';
     return [
       LLMMessage(role: LLMRole.system, content: system, cacheControl: true),
       LLMMessage(role: LLMRole.user, content: user),
@@ -324,9 +326,11 @@ $draftContent''';
     final list = [
       for (var i = 0; i < targets.length; i++) '${i + 1}. ${targets[i]}',
     ].join('\n');
+    final targetSection =
+        '【本批待生成章节（共 ${targets.length} 章，JSON 数组必须严格输出 ${targets.length} 条并按序一一对应，严禁缺漏）】\n$list';
     final user = context.trim().isEmpty
-        ? '【本批待生成章节】\n$list'
-        : '【本批上下文】\n$context\n\n【本批待生成章节】\n$list';
+        ? targetSection
+        : '${context.trim()}\n\n$targetSection';
     return [
       LLMMessage(role: LLMRole.system, content: system, cacheControl: true),
       LLMMessage(role: LLMRole.user, content: user),
@@ -382,8 +386,13 @@ $draftContent''';
     required String systemId,
     required String renderedContext,
     String? instruction,
+    String? staticContext,
+    bool cacheControl = false,
   }) {
-    final system = library.resolvedText(systemId);
+    final baseSystem = library.resolvedText(systemId);
+    final system = (staticContext != null && staticContext.trim().isNotEmpty)
+        ? '$baseSystem\n\n${staticContext.trim()}'
+        : baseSystem;
     final user = StringBuffer(
       renderedContext.isEmpty ? '（暂无可用背景信息，请基于常识规划）' : renderedContext,
     );
@@ -391,7 +400,11 @@ $draftContent''';
       user.write('\n\n【附加要求】\n${instruction.trim()}');
     }
     return [
-      LLMMessage(role: LLMRole.system, content: system),
+      LLMMessage(
+        role: LLMRole.system,
+        content: system,
+        cacheControl: cacheControl,
+      ),
       LLMMessage(role: LLMRole.user, content: user.toString()),
     ];
   }

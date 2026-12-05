@@ -25,8 +25,104 @@ import '../../core/widgets/story_timeline_view.dart';
 import '../../core/widgets/streaming_status_chip.dart';
 import '../../core/widgets/thinking_process_card.dart';
 import '../../core/widgets/zm_widgets.dart';
+import '../../domain/creation/creation_session_engine.dart';
+import '../../domain/models/blueprint_models.dart';
 import '../../domain/models/novel_domain.dart';
 import '../../domain/writing/context_builder.dart';
+
+/// 构造大纲页「批量生成细纲」的 KV-Cache 友好双层上下文：
+/// - `staticContext` 置于 `system`（`cacheControl: true`），承载全书静态背景 + 全量卷纲；
+/// - `userContext` 置于 `user`，顶部以固定标题追加式放入此前全部已完成细纲（不再截断最近 6 章），尾部放置本卷后续章节与本批待生成列表。
+({String staticContext, String userContext}) buildBatchChapterOutlinePromptParts({
+  required NovelBundle bundle,
+  required VolumeBundle volumeBundle,
+  required List<String> targetTitles,
+  int maxHistoryChars = 80000,
+}) {
+  final staticParts = <String>[];
+  if (bundle.novel.synopsis.trim().isNotEmpty) {
+    staticParts.add('【作品梗概】\n${bundle.novel.synopsis.trim()}');
+  }
+  final styleGuide = bundle.novel.styleGuide?.trim() ?? '';
+  if (styleGuide.isNotEmpty) {
+    staticParts.add('【风格约束】\n$styleGuide');
+  }
+  if (bundle.characters.isNotEmpty) {
+    final chars = bundle.characters.take(36).map((c) {
+      final role = (c.role ?? '').trim();
+      final pers = (c.personality ?? '').trim();
+      final meta = <String>[
+        if (role.isNotEmpty) role,
+        if (pers.isNotEmpty) pers,
+      ];
+      return meta.isEmpty ? '- ${c.name}' : '- ${c.name}（${meta.join('｜')}）';
+    }).join('\n');
+    staticParts.add('【角色档案】\n$chars');
+  }
+  if (bundle.worldEntries.isNotEmpty) {
+    final worlds = bundle.worldEntries
+        .take(32)
+        .map((w) => '- [${w.category}] ${w.name}：${w.content.trim()}')
+        .join('\n');
+    staticParts.add('【世界观设定】\n$worlds');
+  }
+  final volOutlines = <String>[];
+  for (final v in bundle.volumes) {
+    final o = (v.volume.outline ?? '').trim();
+    if (o.isEmpty) continue;
+    volOutlines.add('■ ${v.volume.name}：$o');
+  }
+  if (volOutlines.isNotEmpty) {
+    staticParts.add('【全书完整卷纲（全量）】\n${volOutlines.join('\n\n')}');
+  }
+
+  final doneEntries = <String>[];
+  for (final v in bundle.volumes) {
+    for (final c in v.chapters) {
+      final outline = (c.chapter.detailedOutline ?? '').trim();
+      if (outline.isEmpty) continue;
+      final cards = c.sceneCards;
+      final cardPart = cards.isEmpty
+          ? ''
+          : '\n  场景卡：${cards.map((sc) => '目标=${sc.goal}｜阻力=${sc.obstacle}｜钩子=${sc.hook}').join(' / ')}';
+      doneEntries.add('- [${v.volume.name}] ${c.chapter.title}：$outline$cardPart');
+    }
+  }
+
+  final userParts = <String>[];
+  if (doneEntries.isNotEmpty) {
+    userParts.add(
+      CreationSessionEngine.renderAppendOnlyHistoryBlock(
+        header: '【已完成章细纲（全量按序，供前情承接与全书一致性对齐）】',
+        entries: doneEntries,
+        maxChars: maxHistoryChars,
+        blockSize: 20,
+        omittedUnit: '章',
+      ),
+    );
+  }
+  userParts.add('【当前规划所在卷】${volumeBundle.volume.name}');
+
+  final targetSet = targetTitles.toSet();
+  final futureChapters = volumeBundle.chapters
+      .where((c) => !targetSet.contains(c.chapter.title))
+      .map((c) => c.chapter.title)
+      .toList();
+  if (futureChapters.isNotEmpty) {
+    userParts.add('【本卷其他章节标题】${futureChapters.join('、')}');
+  }
+  final numbered = [
+    for (var i = 0; i < targetTitles.length; i++) '${i + 1}. ${targetTitles[i]}',
+  ].join('\n');
+  userParts.add(
+    '【本批待生成章节（共 ${targetTitles.length} 章，JSON 数组必须严格输出 ${targetTitles.length} 条并按序一一对应，严禁缺漏）】\n$numbered',
+  );
+
+  return (
+    staticContext: staticParts.join('\n\n'),
+    userContext: userParts.join('\n\n'),
+  );
+}
 
 /// 作品「大纲与伏笔」统一视图：卷章四维结构 + AI 卷纲/细纲/批量细纲 + 独立伏笔台账 + 故事时间线
 class OutlineAndForeshadowView extends ConsumerStatefulWidget {
@@ -250,36 +346,23 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
     }
     final batch = pending.take(5).toList();
     final titles = batch.map((c) => c.chapter.title).toList();
-
-    final contextBuf = StringBuffer()
-      ..writeln('【作品梗概】\n${bundle.novel.synopsis}')
-      ..writeln('\n【所在卷】${volume.name}');
-    if ((volume.outline ?? '').isNotEmpty) {
-      contextBuf.writeln('卷纲：${volume.outline}');
-    }
-    final doneChapters = volBundle.chapters
-        .where((c) => (c.chapter.detailedOutline ?? '').trim().isNotEmpty)
-        .toList();
-    if (doneChapters.isNotEmpty) {
-      contextBuf.writeln('\n【已完成细纲】');
-      for (final d in doneChapters.take(6)) {
-        contextBuf.writeln('- ${d.chapter.title}：${d.chapter.detailedOutline}');
-      }
-    }
-    final futureChapters = volBundle.chapters
-        .where((c) => !batch.any((b) => b.chapter.id == c.chapter.id))
-        .map((c) => c.chapter.title)
-        .toList();
-    if (futureChapters.isNotEmpty) {
-      contextBuf.writeln('\n【本卷其他章节标题】${futureChapters.join('、')}');
-    }
+    final batchHistoryBudget = (provider.contextBudgetChars * 0.6)
+        .round()
+        .clamp(60000, 300000);
+    final parts = buildBatchChapterOutlinePromptParts(
+      bundle: bundle,
+      volumeBundle: volBundle,
+      targetTitles: titles,
+      maxHistoryChars: batchHistoryBudget,
+    );
 
     final lib = ref.read(promptLibraryProvider);
     var messages = PromptTemplates.outline(
       library: lib,
       systemId: PromptID.chapterBatchOutline,
-      renderedContext:
-          '${contextBuf.toString()}\n\n【本批待生成章节】\n${[for (var i = 0; i < titles.length; i++) '${i + 1}. ${titles[i]}'].join('\n')}',
+      staticContext: parts.staticContext,
+      renderedContext: parts.userContext,
+      cacheControl: true,
     );
     messages = PromptTemplates.applyingExtra(
       provider.systemPromptExtra,
@@ -311,6 +394,7 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
         config: GenerationConfig(
           temperature: provider.temperature,
           maxTokens: provider.maxTokens,
+          enablePromptCacheControl: true,
         ),
         cancelToken: _cancel,
       )) {
@@ -338,21 +422,25 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
         }
         return;
       }
+      final db = ref.read(appDatabaseProvider);
+      final knownChars = (await db.getCharacters(widget.novelId))
+          .map((c) => CreationSessionEngine.stripNameDecoration(c.name))
+          .where((n) => n.isNotEmpty)
+          .toSet();
+      var nextCharOrder = knownChars.length;
+      const uuid = Uuid();
+
+      // 优先标题精准/去序号前缀匹配，未命中条目再按顺序补位写入剩余目标章
+      final remainingTargets = [...batch];
+      final unmatchedItems = <Map<String, dynamic>>[];
       var written = 0;
-      for (var i = 0; i < batch.length; i++) {
-        final target = batch[i];
-        final match =
-            parsed
-                .where(
-                  (m) =>
-                      _normalize(m['title']?.toString() ?? '') ==
-                      _normalize(target.chapter.title),
-                )
-                .firstOrNull ??
-            (i < parsed.length ? parsed[i] : null);
-        if (match == null) continue;
+
+      Future<void> writeMatch(
+        ChapterBundle target,
+        Map<String, dynamic> match,
+      ) async {
         final outline = match['detailed_outline']?.toString().trim() ?? '';
-        if (outline.isEmpty) continue;
+        if (outline.isEmpty) return;
         final cardsRaw = match['scene_cards'];
         final cards = cardsRaw is List
             ? cardsRaw.map(SceneCard.fromJson).where((c) => !c.isEmpty).toList()
@@ -364,6 +452,59 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
           sceneCards: cards.isEmpty ? null : cards,
         );
         written++;
+
+        final ncRaw = match['new_characters'] ?? match['newCharacters'];
+        if (ncRaw is List) {
+          for (final rawChar in ncRaw) {
+            final c = BlueprintCharacter.fromJson(rawChar);
+            final cName = c.name?.trim() ?? '';
+            final norm = CreationSessionEngine.stripNameDecoration(cName);
+            if (norm.isEmpty || knownChars.contains(norm)) continue;
+            final roleText = (c.role ?? '').trim().isNotEmpty
+                ? c.role!.trim()
+                : '单元配角';
+            await db.upsertCharacter(
+              CharactersCompanion.insert(
+                id: uuid.v4(),
+                novelId: widget.novelId,
+                name: cName,
+                role: Value(roleText),
+                appearance: Value(c.appearance?.trim()),
+                personality: Value(c.personality?.trim()),
+                background: Value('书中定位：$roleText'),
+                currentGoal: Value(c.goal?.trim()),
+                isSceneRelevant: const Value(false),
+                sortOrder: Value(nextCharOrder++),
+              ),
+            );
+            knownChars.add(norm);
+          }
+        }
+      }
+
+      for (final m in parsed) {
+        final outline = m['detailed_outline']?.toString().trim() ?? '';
+        if (outline.isEmpty) continue;
+        final rawTitle = m['title']?.toString() ?? '';
+        final hitIdx = remainingTargets.indexWhere(
+          (t) =>
+              _normalize(rawTitle) == _normalize(t.chapter.title) ||
+              _normalize(CreationSessionEngine.stripOrdinalPrefix(rawTitle)) ==
+                  _normalize(
+                    CreationSessionEngine.stripOrdinalPrefix(t.chapter.title),
+                  ),
+        );
+        if (hitIdx >= 0) {
+          final target = remainingTargets.removeAt(hitIdx);
+          await writeMatch(target, m);
+        } else {
+          unmatchedItems.add(m);
+        }
+      }
+      for (final m in unmatchedItems) {
+        if (remainingTargets.isEmpty) break;
+        final target = remainingTargets.removeAt(0);
+        await writeMatch(target, m);
       }
       if (mounted) showZmSnackBar(context, '已批量写入 $written 章细纲');
     } catch (e) {

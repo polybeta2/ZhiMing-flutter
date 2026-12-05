@@ -512,6 +512,11 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final supplement = supplements.isEmpty ? null : supplements.join('\n\n');
     final sourceCtx = await widget.resolveSourceContext?.call(bundle);
 
+    final batchHistoryBudget = (provider.contextBudgetChars * 0.6)
+        .round()
+        .clamp(60000, 300000);
+    var batchTargets = const <String>[];
+
     List<LLMMessage> msgs;
     switch (kind) {
       case CreationStreamKind.clarify:
@@ -551,10 +556,17 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       case CreationStreamKind.volumeBatch:
         final targets = engine.pendingVolumes(engine.state.volumesPerBatch);
         if (targets.isEmpty) return;
+        batchTargets = targets;
         msgs = PromptTemplates.creationVolumeBatch(
           library: lib,
-          staticContext: engine.staticBatchContext(sourceWindow: sourceCtx),
-          context: engine.dynamicVolumeBatchContext(targets),
+          staticContext: engine.staticBatchContext(
+            sourceWindow: sourceCtx,
+            excludeAddedInPhase: 'volumeBatch',
+          ),
+          context: engine.dynamicVolumeBatchContext(
+            targets,
+            maxHistoryChars: batchHistoryBudget,
+          ),
           targets: targets,
           supplement: supplement,
         );
@@ -576,10 +588,18 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       case CreationStreamKind.chapterBatch:
         final targets = engine.pendingChapters(engine.state.chaptersPerBatch);
         if (targets.isEmpty) return;
+        batchTargets = targets;
         msgs = PromptTemplates.creationChapterBatch(
           library: lib,
-          staticContext: engine.staticBatchContext(sourceWindow: sourceCtx),
-          context: engine.dynamicChapterBatchContext(targets),
+          staticContext: engine.staticBatchContext(
+            sourceWindow: sourceCtx,
+            includeFullVolumeOutlines: true,
+            excludeAddedInPhase: 'chapterBatch',
+          ),
+          context: engine.dynamicChapterBatchContext(
+            targets,
+            maxHistoryChars: batchHistoryBudget,
+          ),
           targets: targets,
           supplement: supplement,
         );
@@ -645,6 +665,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         kind: kind,
         raw: raw.toString(),
         chapterNameTargetIndex: chapterNameVolIdx,
+        expectedTargets: batchTargets,
       );
       await _persistCreationState();
 
@@ -1370,6 +1391,10 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       },
                       onChaptersPerBatchChanged: (n) {
                         setState(() => _engine!.state.chaptersPerBatch = n);
+                        _persistCreationState();
+                      },
+                      onVolumesPerBatchChanged: (n) {
+                        setState(() => _engine!.state.volumesPerBatch = n);
                         _persistCreationState();
                       },
                       onEditBlueprint: () async {

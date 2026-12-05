@@ -1,10 +1,15 @@
 import 'package:drift/native.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zhiming/core/database/app_database.dart';
 import 'package:zhiming/core/database/novel_repository.dart';
+import 'package:zhiming/core/prompts/prompt_library.dart';
+import 'package:zhiming/core/prompts/prompt_templates.dart';
 import 'package:zhiming/domain/creation/creation_session_engine.dart';
 import 'package:zhiming/domain/models/blueprint_models.dart';
 import 'package:zhiming/domain/writing/assistant_patch.dart';
+import 'package:zhiming/features/assistant/blueprint_review_card.dart';
+import 'package:zhiming/features/outline/outline_and_foreshadow_view.dart';
 
 void main() {
   group('CreationSessionEngine & Blueprint tolerant decoding', () {
@@ -100,6 +105,338 @@ void main() {
         CreationSessionEngine.fuzzyMatchIndex(['第一卷：雾起', '第二卷：海沉'], '雾起'),
         0,
       );
+    });
+
+    test('batch matching strips ordinal prefixes, falls back positionally on title drift, and reports partial returns', () {
+      final chapters = [
+        BlueprintChapter(title: '初入副本'),
+        BlueprintChapter(title: '规则漏洞'),
+        BlueprintChapter(title: '碎裂的规则'),
+        BlueprintChapter(title: '龙娘与法阵'),
+      ];
+      final engine = CreationSessionEngine(
+        CreationSessionState(
+          chaptersPerBatch: 4,
+          blueprint: NovelBlueprint(
+            titleSuggestion: '测试长篇',
+            volumes: [BlueprintVolume(name: '第一卷：开篇', chapters: chapters)],
+          ),
+        ),
+      );
+      final targets = engine.pendingChapters(4);
+      expect(targets, ['初入副本', '规则漏洞', '碎裂的规则', '龙娘与法阵']);
+
+      // Model adds "第N章" prefix on #3 and completely drifts title on #4
+      final res1 = engine.settle(
+        kind: CreationStreamKind.chapterBatch,
+        expectedTargets: targets,
+        raw: '''[
+          {"title": "初入副本", "detailed_outline": "细纲1"},
+          {"title": "规则漏洞", "detailed_outline": "细纲2"},
+          {"title": "第3章：碎裂的规则", "detailed_outline": "细纲3"},
+          {"title": "封印之下的秘密", "detailed_outline": "细纲4"}
+        ]''',
+      );
+      expect(res1.error, isNull);
+      expect(engine.outlineProgress.outlineDone, 4);
+      expect(chapters[2].title, '碎裂的规则');
+      expect(chapters[2].detailedOutline, '细纲3');
+      expect(chapters[3].title, '龙娘与法阵');
+      expect(chapters[3].detailedOutline, '细纲4');
+
+      // Partial return (3 of 4) alerts user and keeps 4th chapter pending
+      final partialEngine = CreationSessionEngine(
+        CreationSessionState(
+          chaptersPerBatch: 4,
+          blueprint: NovelBlueprint(
+            volumes: [
+              BlueprintVolume(
+                name: '第一卷',
+                chapters: [
+                  BlueprintChapter(title: '甲'),
+                  BlueprintChapter(title: '乙'),
+                  BlueprintChapter(title: '丙'),
+                  BlueprintChapter(title: '丁'),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+      final partialTargets = partialEngine.pendingChapters(4);
+      final partialRes = partialEngine.settle(
+        kind: CreationStreamKind.chapterBatch,
+        expectedTargets: partialTargets,
+        raw: '''[
+          {"title": "甲", "detailed_outline": "A"},
+          {"title": "乙", "detailed_outline": "B"},
+          {"title": "丙", "detailed_outline": "C"}
+        ]''',
+      );
+      expect(partialRes.message, contains('本批请求 4 章、实收 3 章'));
+      expect(partialEngine.pendingChapters(4), ['丁']);
+    });
+
+    test('volumeBatch & chapterBatch preserve append-only full history and system KV prefix stability', () {
+      const lib = PromptLibraryState();
+      final chapters = [
+        for (var i = 1; i <= 12; i++) BlueprintChapter(title: '第$i天事件$i'),
+      ];
+      final bp = NovelBlueprint(
+        titleSuggestion: '惊悚长篇',
+        synopsis: '程序员发现规则漏洞的故事',
+        styleGuide: '轻松吐槽反差感',
+        characters: [
+          BlueprintCharacter(name: '林安', role: '主角', personality: '冷静吐槽', goal: '活着'),
+          BlueprintCharacter(name: '老周', role: '常驻配角', personality: '精明情报贩子', goal: '赚钱'),
+        ],
+        worldbuilding: [
+          BlueprintWorld(category: '货币', name: '诡币', content: '副本通用结算货币'),
+        ],
+        volumes: [
+          BlueprintVolume(
+            name: '第一卷：BUG刷级',
+            outline: '林安利用空指针卡死在S级副本里满级。',
+            chapters: chapters.sublist(0, 8),
+          ),
+          BlueprintVolume(
+            name: '第二卷：初遇渊璃',
+            outline: '林安深入秘境解开蓝衣龙娘渊璃的封印。',
+            chapters: chapters.sublist(8),
+          ),
+        ],
+      );
+      final engine = CreationSessionEngine(
+        CreationSessionState(chaptersPerBatch: 4, blueprint: bp),
+      );
+
+      // Fill batches 1 (ch 1..4) and 2 (ch 5..8), introducing a new_character mid-batch!
+      engine.settle(
+        kind: CreationStreamKind.chapterBatch,
+        expectedTargets: engine.pendingChapters(4),
+        raw: '''[
+          ${[for (var i = 1; i <= 4; i++) '{"title":"第$i天事件$i","detailed_outline":"详细大纲内容_$i"}'].join(',')}
+        ]''',
+      );
+      final batch2Targets = engine.pendingChapters(4);
+      final batch2Msgs = PromptTemplates.creationChapterBatch(
+        library: lib,
+        staticContext: engine.staticBatchContext(
+          includeFullVolumeOutlines: true,
+          excludeAddedInPhase: 'chapterBatch',
+        ),
+        context: engine.dynamicChapterBatchContext(batch2Targets),
+        targets: batch2Targets,
+      );
+
+      engine.settle(
+        kind: CreationStreamKind.chapterBatch,
+        expectedTargets: batch2Targets,
+        raw: '''[
+          ${[for (var i = 5; i <= 8; i++) '{"title":"第$i天事件$i","detailed_outline":"详细大纲内容_$i"${i == 5 ? ',"new_characters":[{"name":"黑猫老板","role":"常驻配角","personality":"贪财","goal":"收古董"}]' : ''}}'].join(',')}
+        ]''',
+      );
+      expect(bp.characters.any((c) => c.name == '黑猫老板'), isTrue);
+
+      final batch3Targets = engine.pendingChapters(4);
+      final batch3Msgs = PromptTemplates.creationChapterBatch(
+        library: lib,
+        staticContext: engine.staticBatchContext(
+          includeFullVolumeOutlines: true,
+          excludeAddedInPhase: 'chapterBatch',
+        ),
+        context: engine.dynamicChapterBatchContext(batch3Targets),
+        targets: batch3Targets,
+      );
+
+      // System message is 100% byte-identical even though 黑猫老板 was added mid-loop!
+      expect(batch3Msgs[0].content, equals(batch2Msgs[0].content));
+      expect(batch3Msgs[0].content, contains('【全书完整卷纲（全量）】'));
+      expect(batch3Msgs[0].content, contains('林安利用空指针卡死在S级副本里满级。'));
+
+      // ALL 8 prior chapters (not just last 5!) are present in batch3 user message
+      for (var i = 1; i <= 8; i++) {
+        expect(batch3Msgs[1].content, contains('详细大纲内容_$i'));
+      }
+      // Append-only prefix stability: batch3 user starts byte-for-byte with batch2's history prefix
+      final batch2HistoryEnd = batch2Msgs[1].content.indexOf('\n\n【后续章节】');
+      final batch2HistoryPrefix = batch2Msgs[1].content.substring(0, batch2HistoryEnd);
+      expect(batch3Msgs[1].content.startsWith(batch2HistoryPrefix), isTrue);
+
+      // Block-aligned cap omits oldest blocks of 20 chapters when exceeding maxHistoryChars
+      final hugeEntries = [
+        for (var i = 1; i <= 45; i++) '- [卷1] 第$i章：${'甲' * 100}',
+      ];
+      final trimmed41 = CreationSessionEngine.renderAppendOnlyHistoryBlock(
+        header: '【已完成章细纲（全量按序，供前情承接与全书一致性对齐）】',
+        entries: hugeEntries.sublist(0, 41),
+        maxChars: 2800,
+        blockSize: 20,
+      );
+      final trimmed42 = CreationSessionEngine.renderAppendOnlyHistoryBlock(
+        header: '【已完成章细纲（全量按序，供前情承接与全书一致性对齐）】',
+        entries: hugeEntries.sublist(0, 42),
+        maxChars: 2800,
+        blockSize: 20,
+      );
+      expect(trimmed42.startsWith(trimmed41), isTrue);
+      expect(trimmed41, contains('省略最早 20 条'));
+    });
+
+    test('persistBlueprintToDb writes role & smart isSceneRelevant (core=true, supporting=false)', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = NovelRepository(db);
+      final novelId = await repo.createCreationNovel(title: '群像', brief: '测试');
+      final bp = NovelBlueprint(
+        titleSuggestion: '群像测试',
+        characters: [
+          BlueprintCharacter(name: '林安', role: '主角'),
+          BlueprintCharacter(name: '渊璃', role: '女主'),
+          BlueprintCharacter(name: '老周', role: '常驻配角'),
+          BlueprintCharacter(name: '诡异执事', role: '单元反派'),
+        ],
+        volumes: [
+          BlueprintVolume(name: '第一卷', chapters: [BlueprintChapter(title: '第一章')]),
+        ],
+      );
+      await CreationSessionEngine.persistBlueprintToDb(
+        db: db,
+        novelId: novelId,
+        blueprint: bp,
+      );
+      final saved = await db.getCharacters(novelId);
+      final byName = {for (final c in saved) c.name: c};
+      expect(byName['林安']!.role, '主角');
+      expect(byName['林安']!.isSceneRelevant, isTrue);
+      expect(byName['渊璃']!.isSceneRelevant, isTrue);
+      expect(byName['老周']!.role, '常驻配角');
+      expect(byName['老周']!.isSceneRelevant, isFalse);
+      expect(byName['诡异执事']!.isSceneRelevant, isFalse);
+    });
+
+    test('buildBatchChapterOutlinePromptParts preserves all completed outlines & full volume outlines', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = NovelRepository(db);
+      final novelId = await repo.createBlankNovel(title: '测试书');
+      final vol = (await db.getVolumes(novelId)).first;
+      await repo.updateVolumeOutline(novelId: novelId, volumeId: vol.id, outline: '卷一完整卷纲');
+      final firstCh = (await db.getChaptersByVolume(vol.id)).first;
+      await repo.updateChapterOutline(
+        novelId: novelId,
+        chapterId: firstCh.id,
+        detailedOutline: '第1章完整细纲内容',
+      );
+      for (var i = 2; i <= 9; i++) {
+        await repo.addChapter(novelId, vol.id, title: '第$i章');
+      }
+      final chs = await db.getChaptersByVolume(vol.id);
+      for (var i = 1; i < 8; i++) {
+        await repo.updateChapterOutline(
+          novelId: novelId,
+          chapterId: chs[i].id,
+          detailedOutline: '第${i + 1}章完整细纲内容',
+        );
+      }
+      final bundle = (await repo.loadBundle(novelId))!;
+      final parts = buildBatchChapterOutlinePromptParts(
+        bundle: bundle,
+        volumeBundle: bundle.volumes.first,
+        targetTitles: const ['第9章', '第10章'],
+      );
+      expect(parts.staticContext, contains('【全书完整卷纲（全量）】'));
+      expect(parts.staticContext, contains('卷一完整卷纲'));
+      for (var i = 1; i <= 8; i++) {
+        expect(parts.userContext, contains('第$i章完整细纲内容'));
+      }
+      expect(parts.userContext, contains('共 2 章'));
+    });
+
+    testWidgets('BlueprintActionPanel binds dropdown to volumesPerBatch during volume stage and switches to chaptersPerBatch', (tester) async {
+      var volBatch = 3;
+      var chBatch = 4;
+      final state = CreationSessionState(
+        phase: CreationPhase.outlining,
+        volumesPerBatch: volBatch,
+        chaptersPerBatch: chBatch,
+        blueprint: NovelBlueprint(
+          titleSuggestion: '测试作品',
+          volumes: [
+            BlueprintVolume(name: '卷1', outline: '已有'),
+            BlueprintVolume(name: '卷2'),
+            BlueprintVolume(name: '卷3'),
+          ],
+        ),
+      );
+      final engine = CreationSessionEngine(state);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => BlueprintActionPanel(
+                state: state,
+                progress: engine.outlineProgress,
+                busy: false,
+                onGenerateVolumeBatch: () {},
+                onGenerateChapterBatch: () {},
+                onGenerateChapterNames: (_) {},
+                onToggleAutoContinue: (_) {},
+                onVolumesPerBatchChanged: (v) => setState(() {
+                  volBatch = v;
+                  state.volumesPerBatch = v;
+                }),
+                onChaptersPerBatchChanged: (v) => setState(() {
+                  chBatch = v;
+                  state.chaptersPerBatch = v;
+                }),
+                onEditBlueprint: () {},
+                onConfirmPersist: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('3 卷/批'), findsOneWidget);
+      expect(find.text('4 章/批'), findsNothing);
+      expect(find.text('生成卷纲（每批 3 卷，剩 2）'), findsOneWidget);
+
+      await tester.tap(find.text('3 卷/批'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('4 卷/批').last);
+      await tester.pumpAndSettle();
+
+      expect(volBatch, 4);
+      expect(find.text('生成卷纲（每批 4 卷，剩 2）'), findsOneWidget);
+
+      // Complete volumes and verify panel switches to chapter batch mode
+      state.blueprint!.volumes[1].outline = '卷2';
+      state.blueprint!.volumes[2].outline = '卷3';
+      state.blueprint!.volumes[0].chapters = [BlueprintChapter(title: '第1章')];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: BlueprintActionPanel(
+              state: state,
+              progress: engine.outlineProgress,
+              busy: false,
+              onGenerateVolumeBatch: () {},
+              onGenerateChapterBatch: () {},
+              onGenerateChapterNames: (_) {},
+              onToggleAutoContinue: (_) {},
+              onVolumesPerBatchChanged: (_) {},
+              onChaptersPerBatchChanged: (_) {},
+              onEditBlueprint: () {},
+              onConfirmPersist: () {},
+            ),
+          ),
+        ),
+      );
+      expect(find.text('4 章/批'), findsOneWidget);
+      expect(find.text('生成细纲（每批 4 章，剩 1）'), findsOneWidget);
     });
   });
 

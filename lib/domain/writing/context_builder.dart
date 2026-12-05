@@ -102,12 +102,31 @@ abstract final class ContextBuilder {
       maxWorldEntries: worldLimit,
     );
 
-    // Static tier 4-6: 角色固定档案 -> 世界观 -> 人物关系网（越稳定越靠前，高频演化的关系置于 static 末段以保护 KV 前缀）
+    // Static tier 4-6: 角色固定档案 -> 备选配角花名册 -> 世界观 -> 人物关系网（越稳定越靠前，高频演化的关系置于 static 末段以保护 KV 前缀）
     final staticChars = lorebook.characters
         .map(_renderStaticCharacter)
         .toList();
     if (staticChars.isNotEmpty) {
       staticOptional.add(('角色状态', '【角色固定档案】\n${staticChars.join('\n\n')}'));
+    }
+
+    final pickedCharIds = lorebook.characters.map((c) => c.id).toSet();
+    final standbyChars = bundle.characters
+        .where((c) => !pickedCharIds.contains(c.id) && !c.isSceneRelevant)
+        .toList()
+      ..sort((a, b) {
+        final cmp = a.sortOrder.compareTo(b.sortOrder);
+        return cmp != 0 ? cmp : a.id.compareTo(b.id);
+      });
+    if (standbyChars.isNotEmpty) {
+      final rosterLines = standbyChars
+          .take(24)
+          .map(_renderStandbyCharacter)
+          .toList();
+      staticOptional.add((
+        '备选配角花名册',
+        '【备选配角花名册（未直接出现在细纲中，场景需要时可自然召回登场，保持群像与复现）】\n${rosterLines.join('\n')}',
+      ));
     }
 
     final world = lorebook.worldEntries
@@ -961,6 +980,21 @@ abstract final class ContextBuilder {
     }
     if (lines.isEmpty) return null;
     return '【人物关系网（含明暗线）】\n${lines.join('\n')}';
+  }
+
+  static String _renderStandbyCharacter(db.Character c) {
+    final roleRaw = (c.role ?? '').trim();
+    final bgRaw = (c.background ?? '').trim();
+    final roleLabel = roleRaw.isNotEmpty
+        ? roleRaw
+        : bgRaw.replaceFirst('书中定位：', '').trim();
+    final pers = (c.personality ?? '').trim();
+    final persSnippet = pers.length > 40 ? '${pers.substring(0, 40)}…' : pers;
+    final tags = <String>[
+      if (roleLabel.isNotEmpty) roleLabel,
+      if (persSnippet.isNotEmpty) persSnippet,
+    ];
+    return tags.isEmpty ? '- ${c.name}' : '- ${c.name}（${tags.join('｜')}）';
   }
 
   static String? _renderTimelineAnchors(

@@ -10,6 +10,7 @@ class BlueprintCharacter {
     this.appearance,
     this.personality,
     this.goal,
+    this.addedInPhase,
   });
 
   String? name;
@@ -17,6 +18,7 @@ class BlueprintCharacter {
   String? appearance;
   String? personality;
   String? goal;
+  String? addedInPhase;
 
   factory BlueprintCharacter.fromJson(dynamic raw) {
     if (raw is String) return BlueprintCharacter(name: raw.trim());
@@ -27,6 +29,7 @@ class BlueprintCharacter {
         appearance: raw['appearance']?.toString(),
         personality: raw['personality']?.toString(),
         goal: raw['goal']?.toString(),
+        addedInPhase: (raw['added_in_phase'] ?? raw['addedInPhase'])?.toString(),
       );
     }
     return BlueprintCharacter();
@@ -38,6 +41,7 @@ class BlueprintCharacter {
     if (appearance != null) 'appearance': appearance,
     if (personality != null) 'personality': personality,
     if (goal != null) 'goal': goal,
+    if (addedInPhase != null) 'added_in_phase': addedInPhase,
   };
 }
 
@@ -99,18 +103,21 @@ class BlueprintChapter {
     this.detailedOutline,
     this.sceneCards,
     this.foreshadowings,
+    this.newCharacters,
   });
 
   String? title;
   String? detailedOutline;
   List<SceneCard>? sceneCards;
   List<BlueprintForeshadow>? foreshadowings;
+  List<BlueprintCharacter>? newCharacters;
 
   factory BlueprintChapter.fromJson(dynamic raw) {
     if (raw is String) return BlueprintChapter(title: raw.trim());
     if (raw is Map) {
       final cardsRaw = raw['scene_cards'];
       final fsRaw = raw['foreshadowings'];
+      final ncRaw = raw['new_characters'] ?? raw['newCharacters'];
       return BlueprintChapter(
         title: raw['title']?.toString(),
         detailedOutline: (raw['detailed_outline'] ?? raw['detailedOutline'])
@@ -120,6 +127,12 @@ class BlueprintChapter {
             : null,
         foreshadowings: fsRaw is List
             ? fsRaw.map(BlueprintForeshadow.fromJson).toList()
+            : null,
+        newCharacters: ncRaw is List
+            ? ncRaw
+                .map(BlueprintCharacter.fromJson)
+                .where((c) => (c.name ?? '').trim().isNotEmpty)
+                .toList()
             : null,
       );
     }
@@ -133,6 +146,8 @@ class BlueprintChapter {
       'scene_cards': [for (final c in sceneCards!) c.toJson()],
     if (foreshadowings != null)
       'foreshadowings': [for (final f in foreshadowings!) f.toJson()],
+    if (newCharacters != null && newCharacters!.isNotEmpty)
+      'new_characters': [for (final c in newCharacters!) c.toJson()],
   };
 }
 
@@ -143,6 +158,7 @@ class BlueprintVolume {
     this.emotionArc,
     this.conflictLadder,
     this.infoGap,
+    this.newCharacters,
     List<BlueprintChapter>? chapters,
   }) : chapters = chapters ?? [];
 
@@ -151,6 +167,7 @@ class BlueprintVolume {
   List<String>? emotionArc;
   List<ConflictRung>? conflictLadder;
   InfoGap? infoGap;
+  List<BlueprintCharacter>? newCharacters;
   List<BlueprintChapter> chapters;
 
   factory BlueprintVolume.fromJson(dynamic raw) {
@@ -158,6 +175,7 @@ class BlueprintVolume {
     final arcRaw = raw['emotion_arc'];
     final ladderRaw = raw['conflict_ladder'];
     final gapRaw = raw['info_gap'];
+    final ncRaw = raw['new_characters'] ?? raw['newCharacters'];
     final chsRaw = raw['chapters'];
     return BlueprintVolume(
       name: raw['name']?.toString(),
@@ -172,6 +190,12 @@ class BlueprintVolume {
             ]
           : null,
       infoGap: gapRaw != null ? InfoGap.fromJson(gapRaw) : null,
+      newCharacters: ncRaw is List
+          ? ncRaw
+              .map(BlueprintCharacter.fromJson)
+              .where((c) => (c.name ?? '').trim().isNotEmpty)
+              .toList()
+          : null,
       chapters: chsRaw is List
           ? chsRaw.map(BlueprintChapter.fromJson).toList()
           : [],
@@ -185,6 +209,8 @@ class BlueprintVolume {
     if (conflictLadder != null)
       'conflict_ladder': [for (final r in conflictLadder!) r.toJson()],
     if (infoGap != null) 'info_gap': infoGap!.toJson(),
+    if (newCharacters != null && newCharacters!.isNotEmpty)
+      'new_characters': [for (final c in newCharacters!) c.toJson()],
     'chapters': [for (final c in chapters) c.toJson()],
   };
 }
@@ -317,6 +343,7 @@ class VolumeOutlinePatch {
     this.emotionArc,
     this.conflictLadder,
     this.infoGap,
+    this.newCharacters,
   });
 
   final String? name;
@@ -324,12 +351,14 @@ class VolumeOutlinePatch {
   final List<String>? emotionArc;
   final List<ConflictRung>? conflictLadder;
   final InfoGap? infoGap;
+  final List<BlueprintCharacter>? newCharacters;
 
   factory VolumeOutlinePatch.fromJson(dynamic raw) {
     if (raw is! Map) return const VolumeOutlinePatch();
     final arcRaw = raw['emotion_arc'];
     final ladderRaw = raw['conflict_ladder'];
     final gapRaw = raw['info_gap'];
+    final ncRaw = raw['new_characters'] ?? raw['newCharacters'];
     return VolumeOutlinePatch(
       name: raw['name']?.toString(),
       outline: raw['outline']?.toString(),
@@ -343,6 +372,12 @@ class VolumeOutlinePatch {
             ]
           : null,
       infoGap: gapRaw != null ? InfoGap.fromJson(gapRaw) : null,
+      newCharacters: ncRaw is List
+          ? ncRaw
+              .map(BlueprintCharacter.fromJson)
+              .where((c) => (c.name ?? '').trim().isNotEmpty)
+              .toList()
+          : null,
     );
   }
 }

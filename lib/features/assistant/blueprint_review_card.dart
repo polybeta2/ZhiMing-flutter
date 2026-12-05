@@ -191,6 +191,7 @@ class BlueprintActionPanel extends StatelessWidget {
     required this.onGenerateChapterNames,
     required this.onToggleAutoContinue,
     required this.onChaptersPerBatchChanged,
+    this.onVolumesPerBatchChanged,
     required this.onEditBlueprint,
     required this.onConfirmPersist,
     this.isExpansion = false,
@@ -204,6 +205,7 @@ class BlueprintActionPanel extends StatelessWidget {
   final ValueChanged<int> onGenerateChapterNames;
   final ValueChanged<bool> onToggleAutoContinue;
   final ValueChanged<int> onChaptersPerBatchChanged;
+  final ValueChanged<int>? onVolumesPerBatchChanged;
   final VoidCallback onEditBlueprint;
   final VoidCallback onConfirmPersist;
   final bool isExpansion;
@@ -281,7 +283,7 @@ class BlueprintActionPanel extends StatelessWidget {
                     onPressed: busy ? null : onGenerateVolumeBatch,
                     icon: const Icon(Icons.layers_outlined, size: 16),
                     label: Text(
-                      '生成卷纲（剩余 ${progress.volumeTotal - progress.volumeDone}）',
+                      '生成卷纲（每批 ${state.volumesPerBatch} 卷，剩 ${progress.volumeTotal - progress.volumeDone}）',
                     ),
                   )
                 else if (emptyTitleVolIdx >= 0)
@@ -304,17 +306,28 @@ class BlueprintActionPanel extends StatelessWidget {
                   ),
                 if (needVolumes || needChapters) ...[
                   DropdownButton<int>(
-                    value: state.chaptersPerBatch.clamp(1, 5),
+                    value: (needVolumes
+                            ? state.volumesPerBatch
+                            : state.chaptersPerBatch)
+                        .clamp(1, 5),
                     isDense: true,
                     underline: const SizedBox.shrink(),
                     items: [
                       for (var n = 1; n <= 5; n++)
-                        DropdownMenuItem(value: n, child: Text('$n 章/批')),
+                        DropdownMenuItem(
+                          value: n,
+                          child: Text(needVolumes ? '$n 卷/批' : '$n 章/批'),
+                        ),
                     ],
                     onChanged: busy
                         ? null
                         : (v) {
-                            if (v != null) onChaptersPerBatchChanged(v);
+                            if (v == null) return;
+                            if (needVolumes) {
+                              onVolumesPerBatchChanged?.call(v);
+                            } else {
+                              onChaptersPerBatchChanged(v);
+                            }
                           },
                   ),
                   FilterChip(

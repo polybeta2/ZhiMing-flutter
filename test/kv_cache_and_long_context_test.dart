@@ -719,5 +719,93 @@ void main() {
         expect(ctx2.staticPrefix.startsWith(stablePrefix1), isTrue);
       },
     );
+
+    test(
+      'standby supporting cast roster renders in staticPrefix and remains byte-identical across mutable state changes',
+      () {
+        final now = DateTime(2026, 11, 27);
+        final lead = Character(
+          id: 'c1',
+          novelId: 'n1',
+          name: '林安',
+          role: '主角',
+          aliasesJson: '[]',
+          personality: '冷静吐槽',
+          isSceneRelevant: true,
+          arcJson: '[]',
+          sortOrder: 0,
+        );
+        final standbyA = Character(
+          id: 'c2',
+          novelId: 'n1',
+          name: '老周',
+          role: '常驻配角',
+          aliasesJson: '[]',
+          personality: '爱占小便宜的情报贩子',
+          currentLocation: '副本大厅茶摊',
+          physicalState: '轻微擦伤',
+          currentGoal: '囤积诡币',
+          isSceneRelevant: false,
+          arcJson: '[]',
+          sortOrder: 1,
+        );
+        final standbyB = standbyA.copyWith(
+          currentLocation: const Value('黑市地下室'),
+          physicalState: const Value('手臂缠绷带'),
+          currentGoal: const Value('跑路'),
+        );
+
+        final ch1 = _makeChapter(id: 'ch1', order: 1, outline: '林安独自测试副本边缘漏洞。', now: now);
+        final ch2 = _makeChapter(id: 'ch2', order: 2, outline: '林安离开边缘前往新区域。', now: now);
+
+        NovelBundle mkBundle(Character standby) => NovelBundle(
+          novel: Novel(
+            id: 'n1',
+            title: '测试',
+            synopsis: '',
+            styleGuide: '轻松吐槽',
+            enabledTagIdsJson: '[]',
+            r18Enabled: false,
+            lastTotalWordCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          ),
+          volumes: [
+            VolumeBundle(
+              volume: const Volume(
+                id: 'v1',
+                novelId: 'n1',
+                name: '第一卷',
+                sortOrder: 1,
+              ),
+              chapters: [ch1, ch2],
+            ),
+          ],
+          characters: [lead, standby],
+          worldEntries: const [],
+          foreshadowings: const [],
+          relations: const [],
+          timelineEvents: const [],
+        );
+
+        final ctx1 = ContextBuilder.buildContinueContext(
+          chapter: ch1,
+          bundle: mkBundle(standbyA),
+          budgetChars: 30000,
+        );
+        final ctx2 = ContextBuilder.buildContinueContext(
+          chapter: ch2,
+          bundle: mkBundle(standbyB),
+          budgetChars: 30000,
+        );
+
+        expect(ctx1.staticPrefix, contains('【备选配角花名册'));
+        expect(ctx1.staticPrefix, contains('老周（常驻配角｜爱占小便宜的情报贩子）'));
+        // Mutable fields must never leak into standby roster / staticPrefix
+        expect(ctx1.staticPrefix, isNot(contains('副本大厅茶摊')));
+        expect(ctx2.staticPrefix, isNot(contains('黑市地下室')));
+        expect(ctx1.staticPrefix, equals(ctx2.staticPrefix));
+      },
+    );
   });
 }
