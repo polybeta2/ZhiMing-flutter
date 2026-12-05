@@ -2,6 +2,7 @@ import AVFoundation
 import CoreLocation
 import Flutter
 import UIKit
+import WebKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -16,6 +17,15 @@ import UIKit
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     if let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "ZhiMingBackgroundKeepAlive") {
       BackgroundKeepAliveHandler.shared.register(messenger: registrar.messenger())
+    }
+    if let webStorageRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "ZhiMingWebViewStorage") {
+      WebViewStorageCleanerHandler.shared.register(messenger: webStorageRegistrar.messenger())
+    }
+    if let ephemeralRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "ZhiMingEphemeralWebView") {
+      ephemeralRegistrar.register(
+        EphemeralWKWebViewFactory(messenger: ephemeralRegistrar.messenger()),
+        withId: "zhiming/ephemeral_wkwebview"
+      )
     }
   }
 }
@@ -464,5 +474,134 @@ final class BackgroundKeepAliveHandler: NSObject, CLLocationManagerDelegate {
     @unknown default:
       return "unknown"
     }
+  }
+}
+
+/// 清理默认 WKWebsiteDataStore 残留，避免跨次访问留下 Cookie / IndexedDB / localStorage。
+final class WebViewStorageCleanerHandler: NSObject {
+  static let shared = WebViewStorageCleanerHandler()
+  private var channel: FlutterMethodChannel?
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let methodChannel = FlutterMethodChannel(
+      name: "zhiming/webview_storage",
+      binaryMessenger: messenger
+    )
+    methodChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "clearAll":
+        DispatchQueue.main.async {
+          let types = WKWebsiteDataStore.allWebsiteDataTypes()
+          WKWebsiteDataStore.default().removeData(
+            ofTypes: types,
+            modifiedSince: Date(timeIntervalSince1970: 0)
+          ) {
+            result(true)
+          }
+        }
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    channel = methodChannel
+  }
+}
+
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+  weak var target: WKScriptMessageHandler?
+
+  init(_ target: WKScriptMessageHandler) {
+    self.target = target
+  }
+
+  func userContentController(
+    _ userContentController: WKUserContentController,
+    didReceive message: WKScriptMessage
+  ) {
+    target?.userContentController(userContentController, didReceive: message)
+  }
+}
+
+/// 每次创建均分配独立内存级 `WKWebsiteDataStore.nonPersistent()` 的 WebView 工厂。
+final class EphemeralWKWebViewFactory: NSObject, FlutterPlatformViewFactory {
+  private let messenger: FlutterBinaryMessenger
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.messenger = messenger
+    super.init()
+  }
+
+  func createArgsCodec() -> FlutterMessageCodec & NSObjectProtocol {
+    return FlutterStandardMessageCodec.sharedInstance()
+  }
+
+  func create(
+    withFrame frame: CGRect,
+    viewIdentifier viewId: Int64,
+    arguments args: Any?
+  ) -> FlutterPlatformView {
+    return EphemeralWKWebView(
+      frame: frame,
+      viewId: viewId,
+      args: args,
+      messenger: messenger
+    )
+  }
+}
+
+final class EphemeralWKWebView: NSObject, FlutterPlatformView, WKScriptMessageHandler {
+  private let webView: WKWebView
+  private let channel: FlutterMethodChannel
+
+  init(
+    frame: CGRect,
+    viewId: Int64,
+    args: Any?,
+    messenger: FlutterBinaryMessenger
+  ) {
+    let params = args as? [String: Any]
+    let html = (params?["html"] as? String) ?? ""
+    let baseUrlStr = (params?["baseUrl"] as? String) ?? "https://matrix.tencent.com/ai-detect/ai_gen"
+    let darkMode = (params?["darkMode"] as? Bool) ?? false
+
+    let config = WKWebViewConfiguration()
+    // 每次实例均使用全新非持久化 WebsiteDataStore（全新 Cookie / IndexedDB / localStorage / 缓存）
+    config.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+    config.allowsInlineMediaPlayback = true
+
+    let wv = WKWebView(frame: frame, configuration: config)
+    let bgColor = darkMode
+      ? UIColor(red: 20.0 / 255.0, green: 18.0 / 255.0, blue: 24.0 / 255.0, alpha: 1.0)
+      : UIColor(red: 248.0 / 255.0, green: 247.0 / 255.0, blue: 250.0 / 255.0, alpha: 1.0)
+    wv.isOpaque = false
+    wv.backgroundColor = bgColor
+    wv.scrollView.backgroundColor = bgColor
+
+    self.webView = wv
+    self.channel = FlutterMethodChannel(
+      name: "zhiming/ephemeral_wkwebview_\(viewId)",
+      binaryMessenger: messenger
+    )
+    super.init()
+
+    // 通过弱引用代理注册脚本桥，避免 WKUserContentController 与视图互相持有
+    config.userContentController.add(WeakScriptMessageHandler(self), name: "ZmCaptcha")
+    wv.loadHTMLString(html, baseURL: URL(string: baseUrlStr))
+  }
+
+  deinit {
+    webView.stopLoading()
+    webView.configuration.userContentController.removeScriptMessageHandler(forName: "ZmCaptcha")
+  }
+
+  func view() -> UIView {
+    return webView
+  }
+
+  func userContentController(
+    _ userContentController: WKUserContentController,
+    didReceive message: WKScriptMessage
+  ) {
+    channel.invokeMethod("onMessage", arguments: message.body)
   }
 }

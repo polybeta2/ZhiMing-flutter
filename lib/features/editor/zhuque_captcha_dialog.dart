@@ -76,6 +76,12 @@ String buildZhuqueCaptchaHtml({
 function sendToFlutter(payload) {
   var msg = JSON.stringify(payload);
   try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.ZmCaptcha && typeof window.webkit.messageHandlers.ZmCaptcha.postMessage === 'function') {
+      window.webkit.messageHandlers.ZmCaptcha.postMessage(msg);
+      return;
+    }
+  } catch (_) {}
+  try {
     if (window.ZmCaptcha && typeof window.ZmCaptcha.postMessage === 'function') {
       window.ZmCaptcha.postMessage(msg);
       return;
@@ -153,6 +159,16 @@ function clearWebStorage(done) {
     done();
   }
   var timer = setTimeout(finish, 600);
+  try {
+    if (document.cookie) {
+      document.cookie.split(';').forEach(function(c) {
+        var name = c.split('=')[0].trim();
+        if (name) {
+          document.cookie = name + '=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/';
+        }
+      });
+    }
+  } catch (_) {}
   try { window.localStorage && window.localStorage.clear(); } catch (_) {}
   try { window.sessionStorage && window.sessionStorage.clear(); } catch (_) {}
 
@@ -216,6 +232,26 @@ bootCaptchaScript();
 </body>
 </html>
 ''';
+}
+
+/// 原生 WebView 存储清理工具（用于 iOS 默认 WKWebsiteDataStore 兜底清零等场景）。
+class ZhuqueWebStorageCleaner {
+  static const MethodChannel _iosStorageChannel = MethodChannel(
+    'zhiming/webview_storage',
+  );
+
+  static Future<void> clearNativeWebsiteData() async {
+    if (Platform.isIOS) {
+      try {
+        await _iosStorageChannel.invokeMethod<bool>('clearAll');
+      } catch (_) {}
+    }
+    if (Platform.isIOS || Platform.isMacOS || Platform.isAndroid) {
+      try {
+        await WebViewCookieManager().clearCookies();
+      } catch (_) {}
+    }
+  }
 }
 
 /// 弹出可见内嵌 WebView，引导用户手动完成腾讯朱雀安全验证码。
@@ -412,7 +448,15 @@ class _ZhuqueCaptchaDialogState extends State<_ZhuqueCaptchaDialog> {
     required bool darkMode,
     required int reloadSeed,
   }) {
-    if (Platform.isIOS || Platform.isMacOS || Platform.isAndroid) {
+    if (Platform.isIOS) {
+      return _IosEphemeralCaptchaWebView(
+        key: ValueKey('ios_cap_$reloadSeed'),
+        html: html,
+        darkMode: darkMode,
+        onMessage: _handleBridgeMessage,
+      );
+    }
+    if (Platform.isMacOS || Platform.isAndroid) {
       return _MobileCaptchaWebView(
         key: ValueKey('mobile_cap_$reloadSeed'),
         html: html,
@@ -434,6 +478,62 @@ class _ZhuqueCaptchaDialogState extends State<_ZhuqueCaptchaDialog> {
       );
     }
     return _FallbackBrowserView(onCopyAndOpenBrowser: _copyAndOpenBrowser);
+  }
+}
+
+/// iOS 专用非持久化 WKWebView：每次打开均通过原生 `WKWebsiteDataStore.nonPersistent()`
+/// 创建完全独立的内存级 WebsiteData（全新 Cookie / IndexedDB / localStorage / 缓存）。
+class _IosEphemeralCaptchaWebView extends StatefulWidget {
+  const _IosEphemeralCaptchaWebView({
+    super.key,
+    required this.html,
+    required this.darkMode,
+    required this.onMessage,
+  });
+
+  final String html;
+  final bool darkMode;
+  final ValueChanged<dynamic> onMessage;
+
+  @override
+  State<_IosEphemeralCaptchaWebView> createState() =>
+      _IosEphemeralCaptchaWebViewState();
+}
+
+class _IosEphemeralCaptchaWebViewState
+    extends State<_IosEphemeralCaptchaWebView> {
+  MethodChannel? _channel;
+
+  void _onPlatformViewCreated(int viewId) {
+    final ch = MethodChannel('zhiming/ephemeral_wkwebview_$viewId');
+    ch.setMethodCallHandler((call) async {
+      if (call.method == 'onMessage') {
+        widget.onMessage(call.arguments);
+      }
+      return null;
+    });
+    _channel = ch;
+  }
+
+  @override
+  void dispose() {
+    _channel?.setMethodCallHandler(null);
+    unawaited(ZhuqueWebStorageCleaner.clearNativeWebsiteData());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return UiKitView(
+      viewType: 'zhiming/ephemeral_wkwebview',
+      creationParams: <String, dynamic>{
+        'html': widget.html,
+        'baseUrl': ZhuqueDetectorService.refererBaseUrl,
+        'darkMode': widget.darkMode,
+      },
+      creationParamsCodec: const StandardMessageCodec(),
+      onPlatformViewCreated: _onPlatformViewCreated,
+    );
   }
 }
 
@@ -471,9 +571,7 @@ class _MobileCaptchaWebViewState extends State<_MobileCaptchaWebView> {
   }
 
   Future<void> _clearAllStorage() async {
-    try {
-      await WebViewCookieManager().clearCookies();
-    } catch (_) {}
+    await ZhuqueWebStorageCleaner.clearNativeWebsiteData();
     try {
       await _controller.clearCache();
     } catch (_) {}
@@ -536,11 +634,26 @@ class _WindowsCaptchaWebView extends StatefulWidget {
 }
 
 class _WindowsCaptchaWebViewState extends State<_WindowsCaptchaWebView> {
+  static bool _winEnvPrepared = false;
+
   final _controller = win_wv.WebviewController();
   StreamSubscription<dynamic>? _msgSub;
   Directory? _virtualRoot;
   bool _ready = false;
   String? _initError;
+
+  static Future<void> _ensureEphemeralEnvironment() async {
+    if (_winEnvPrepared) return;
+    _winEnvPrepared = true;
+    try {
+      final userDataDir = await Directory.systemTemp.createTemp(
+        'zm_zhuque_wv2_',
+      );
+      await win_wv.WebviewController.initializeEnvironment(
+        userDataPath: userDataDir.path,
+      );
+    } catch (_) {}
+  }
 
   @override
   void initState() {
@@ -550,6 +663,7 @@ class _WindowsCaptchaWebViewState extends State<_WindowsCaptchaWebView> {
 
   Future<void> _init() async {
     try {
+      await _ensureEphemeralEnvironment();
       await _controller.initialize();
       await _controller.setBackgroundColor(widget.backgroundColor);
       await _controller.setPopupWindowPolicy(

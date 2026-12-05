@@ -332,7 +332,10 @@ class ZhuqueDetectorService {
     ZhuqueWsConnector? connector,
     this.handshakeTimeout = const Duration(seconds: 15),
     this.detectTimeout = const Duration(seconds: 45),
-  }) : _connector = connector ?? _defaultConnect;
+  }) : _connector = connector ?? debugConnectorOverride ?? _defaultConnect;
+
+  /// 测试钩子：允许 Widget 集成测试在不直连外网的情况下注入模拟连接。
+  static ZhuqueWsConnector? debugConnectorOverride;
 
   static const String wsEndpoint =
       'wss://matrix.tencent.com/ai_gen_txt_server/getClassify';
@@ -531,29 +534,50 @@ class ZhuqueDetectorService {
       }
     } on ZhuqueException {
       rethrow;
-    } on TimeoutException {
-      throw const ZhuqueException(
-        ZhuqueErrorCode.timeout,
-        '朱雀检测等待超时，请检查网络后重试',
-      );
-    } on SocketException catch (e) {
-      throw ZhuqueException(
-        ZhuqueErrorCode.connectionFailed,
-        '无法连接到朱雀服务器：${e.message}',
-      );
-    } on WebSocketException catch (e) {
-      throw ZhuqueException(
-        ZhuqueErrorCode.connectionFailed,
-        'WebSocket 连接异常：${e.message}',
-      );
     } catch (e) {
-      throw ZhuqueException(
-        ZhuqueErrorCode.connectionFailed,
-        '朱雀检测请求失败：$e',
-      );
+      throw _mapTransportError(e, timeoutMsg: '朱雀检测等待超时，请检查网络后重试');
     } finally {
       await reader?.dispose();
     }
+  }
+
+  /// 实时向腾讯朱雀官方服务端查询当前可用次数（不依赖任何本地硬编码上限）。
+  ///
+  /// 每次均新建无状态 WebSocket 连接进行握手读取 `availableUses`，并在读取后立即关闭。
+  Future<int?> queryRemainingUses({required String fp}) async {
+    _WsJsonReader? reader;
+    try {
+      reader = await _connectAndHandshake(fp);
+      return reader.lastAvailableUses;
+    } on ZhuqueException catch (e) {
+      if (e.code == ZhuqueErrorCode.quotaExceeded) {
+        return 0;
+      }
+      rethrow;
+    } catch (e) {
+      throw _mapTransportError(e, timeoutMsg: '查询朱雀剩余额度超时，请稍后重试');
+    } finally {
+      await reader?.dispose();
+    }
+  }
+
+  ZhuqueException _mapTransportError(Object e, {required String timeoutMsg}) {
+    if (e is TimeoutException) {
+      return ZhuqueException(ZhuqueErrorCode.timeout, timeoutMsg);
+    }
+    if (e is SocketException) {
+      return ZhuqueException(
+        ZhuqueErrorCode.connectionFailed,
+        '无法连接到朱雀服务器：${e.message}',
+      );
+    }
+    if (e is WebSocketException) {
+      return ZhuqueException(
+        ZhuqueErrorCode.connectionFailed,
+        'WebSocket 连接异常：${e.message}',
+      );
+    }
+    return ZhuqueException(ZhuqueErrorCode.connectionFailed, '朱雀服务请求失败：$e');
   }
 
   Future<_WsJsonReader> _connectAndHandshake(String fp) async {

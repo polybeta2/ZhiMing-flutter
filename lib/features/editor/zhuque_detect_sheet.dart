@@ -21,6 +21,7 @@ Future<void> showZhuqueDetectSheet(
   String? selectedText,
   bool isReadOnly = false,
   bool hasActiveProvider = true,
+  bool autoQueryQuota = true,
   ValueChanged<ZhuqueSegmentLabel>? onLocateSegment,
   ValueChanged<ZhuqueSegmentLabel>? onDeAiSegment,
   ZhuqueDetectorService? detectorService,
@@ -38,6 +39,7 @@ Future<void> showZhuqueDetectSheet(
       selectedText: selectedText,
       isReadOnly: isReadOnly,
       hasActiveProvider: hasActiveProvider,
+      autoQueryQuota: autoQueryQuota,
       onLocateSegment: onLocateSegment,
       onDeAiSegment: onDeAiSegment,
       detectorService: detectorService,
@@ -47,8 +49,8 @@ Future<void> showZhuqueDetectSheet(
 }
 
 /// 腾讯朱雀第三方 AI 检测交互面板：
-/// - 校验 ≥ 350 字最低长度、展示今日剩余免费额度、缓存上次章节检测结果（正文变更标黄提示过期）
-/// - 手动完成 `TencentCaptcha` 弹窗后自动完成 WS 提交与等待分析
+/// - 校验 ≥ 350 字最低长度、实时向官网查询剩余次数（不硬编码每日限额）、缓存上次章节检测结果
+/// - 每次访问验证码与额度查询前均清理/隔离浏览器 WebsiteData，手动完成 `TencentCaptcha` 后提交分析
 /// - 按整章/选区切换，展示 AI 浓度总览、三类特征占比条与逐段风险卡片（支持定位与一键去 AI 味）
 class ZhuqueDetectSheet extends StatefulWidget {
   const ZhuqueDetectSheet({
@@ -59,6 +61,7 @@ class ZhuqueDetectSheet extends StatefulWidget {
     this.selectedText,
     this.isReadOnly = false,
     this.hasActiveProvider = true,
+    this.autoQueryQuota = true,
     this.onLocateSegment,
     this.onDeAiSegment,
     this.detectorService,
@@ -71,6 +74,7 @@ class ZhuqueDetectSheet extends StatefulWidget {
   final String? selectedText;
   final bool isReadOnly;
   final bool hasActiveProvider;
+  final bool autoQueryQuota;
   final ValueChanged<ZhuqueSegmentLabel>? onLocateSegment;
   final ValueChanged<ZhuqueSegmentLabel>? onDeAiSegment;
   final ZhuqueDetectorService? detectorService;
@@ -83,6 +87,8 @@ class ZhuqueDetectSheet extends StatefulWidget {
 class _ZhuqueDetectSheetState extends State<ZhuqueDetectSheet> {
   bool _useSelection = false;
   bool _running = false;
+  bool _queryingQuota = false;
+  bool _quotaQueryFailed = false;
   String? _statusText;
   String? _errorText;
   int? _remainingUses;
@@ -110,7 +116,6 @@ class _ZhuqueDetectSheetState extends State<ZhuqueDetectSheet> {
     try {
       final prefs = await SharedPreferences.getInstance();
       final fp = await ZhuqueLocalStore.getOrCreateFp(prefs);
-      final remaining = ZhuqueLocalStore.loadTodayRemainingUses(prefs);
       final currentHash = ZhuqueLocalStore.contentFingerprint(widget.fullText);
       final cached = ZhuqueLocalStore.loadChapterResult(
         prefs,
@@ -120,14 +125,48 @@ class _ZhuqueDetectSheetState extends State<ZhuqueDetectSheet> {
       if (!mounted) return;
       setState(() {
         _fp = fp;
-        _remainingUses = remaining;
         if (cached != null) {
           _result = cached.result;
           _isStale = cached.isStale;
         }
       });
+      if (widget.autoQueryQuota) {
+        unawaited(_refreshOfficialQuota());
+      }
     } catch (_) {
       // SharedPreferences 未初始化时保持默认状态
+    }
+  }
+
+  Future<void> _refreshOfficialQuota() async {
+    if (_queryingQuota || _running) return;
+    setState(() {
+      _queryingQuota = true;
+      _quotaQueryFailed = false;
+    });
+    try {
+      await ZhuqueWebStorageCleaner.clearNativeWebsiteData();
+      final prefs = await SharedPreferences.getInstance();
+      final fp = _fp ?? await ZhuqueLocalStore.getOrCreateFp(prefs);
+      _fp = fp;
+
+      final service = widget.detectorService ?? ZhuqueDetectorService();
+      final uses = await service.queryRemainingUses(fp: fp);
+      if (uses != null) {
+        await ZhuqueLocalStore.saveTodayRemainingUses(prefs, uses);
+      }
+      if (!mounted) return;
+      setState(() {
+        _remainingUses = uses;
+        _quotaQueryFailed = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _quotaQueryFailed = true);
+    } finally {
+      if (mounted) {
+        setState(() => _queryingQuota = false);
+      }
     }
   }
 
@@ -334,32 +373,77 @@ class _ZhuqueDetectSheetState extends State<ZhuqueDetectSheet> {
               ],
             ),
           ),
-          if (_remainingUses != null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(
-                color: _remainingUses == 0
-                    ? cs.errorContainer.withValues(alpha: 0.7)
-                    : cs.secondaryContainer.withValues(alpha: 0.7),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '今日剩余 $_remainingUses 次',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: _remainingUses == 0
-                      ? cs.onErrorContainer
-                      : cs.onSecondaryContainer,
-                ),
-              ),
-            ),
+          _buildQuotaPill(cs),
           IconButton(
             tooltip: '关闭',
             icon: const Icon(Icons.close, size: 20),
             onPressed: () => Navigator.of(context).pop(),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildQuotaPill(ColorScheme cs) {
+    final exhausted = _remainingUses == 0 && !_queryingQuota;
+    final Color bg;
+    final Color fg;
+    if (exhausted || (_quotaQueryFailed && _remainingUses == null)) {
+      bg = cs.errorContainer.withValues(alpha: 0.7);
+      fg = cs.onErrorContainer;
+    } else {
+      bg = cs.secondaryContainer.withValues(alpha: 0.7);
+      fg = cs.onSecondaryContainer;
+    }
+
+    final String label;
+    if (_queryingQuota) {
+      label = '查询额度…';
+    } else if (_remainingUses != null) {
+      label = '官网剩余 $_remainingUses 次';
+    } else if (_quotaQueryFailed) {
+      label = '额度查询失败 · 重试';
+    } else {
+      label = '查询额度';
+    }
+
+    return Tooltip(
+      message: '点击从腾讯朱雀官网实时刷新剩余次数',
+      child: Material(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(999),
+          onTap: (_queryingQuota || _running) ? null : _refreshOfficialQuota,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_queryingQuota)
+                  SizedBox(
+                    width: 11,
+                    height: 11,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: fg,
+                    ),
+                  )
+                else
+                  Icon(Icons.refresh_rounded, size: 13, color: fg),
+                const SizedBox(width: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: fg,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

@@ -347,12 +347,45 @@ void main() {
       expect(edited!.isStale, isTrue);
     });
 
-    test('buildZhuqueCaptchaHtml clears web storage/indexedDB before loading TCaptcha', () {
+    test('queryRemainingUses fetches live quota from server without hardcoded 5/day limit', () async {
+      late _FakeWsConnection conn;
+      final service = ZhuqueDetectorService(
+        connector: (uri, headers) async {
+          conn = _FakeWsConnection(
+            onClientMessage: (c, msg) {
+              if (msg.containsKey('fp')) {
+                c.pushJson({'status': 'success', 'availableUses': 20});
+              }
+            },
+          );
+          return conn;
+        },
+      );
+
+      final rem = await service.queryRemainingUses(fp: 'e' * 32);
+      expect(rem, 20);
+      expect(conn.sentMessages, hasLength(1));
+      expect(conn.sentMessages.single['fp'], 'e' * 32);
+      expect(conn.isClosed, isTrue);
+
+      final limitedService = ZhuqueDetectorService(
+        connector: (uri, headers) async => _FakeWsConnection(
+          onClientMessage: (c, msg) {
+            c.pushJson({'status': 'limited'});
+          },
+        ),
+      );
+      expect(await limitedService.queryRemainingUses(fp: 'f' * 32), 0);
+    });
+
+    test('buildZhuqueCaptchaHtml clears cookie/storage/indexedDB before loading TCaptcha', () {
       final html = buildZhuqueCaptchaHtml(darkMode: true);
       expect(html, contains(ZhuqueDetectorService.tcaptchaAppId));
       expect(html, contains('https://captcha.gtimg.com/TCaptcha.js'));
+      expect(html, contains('webkit.messageHandlers.ZmCaptcha'));
       expect(html, contains('ZmCaptcha'));
       expect(html, contains('chrome.webview'));
+      expect(html, contains('document.cookie'));
       expect(html, contains('localStorage.clear()'));
       expect(html, contains('sessionStorage.clear()'));
       expect(html, contains('indexedDB.deleteDatabase'));
@@ -372,6 +405,7 @@ void main() {
               chapterId: 'ch-short',
               chapterTitle: '第1章 短章',
               fullText: '不到三百五十字的测试文本',
+              autoQueryQuota: false,
             ),
           ),
         ),
@@ -386,6 +420,57 @@ void main() {
         ),
       );
       expect(btn.onPressed, isNull);
+    });
+
+    testWidgets('auto-queries official quota on open and refreshes on tap', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({});
+      var queryRound = 0;
+      final fakeService = ZhuqueDetectorService(
+        connector: (uri, headers) async => _FakeWsConnection(
+          onClientMessage: (c, msg) {
+            if (msg.containsKey('fp')) {
+              queryRound++;
+              c.pushJson({
+                'status': 'success',
+                'availableUses': queryRound == 1 ? 17 : 16,
+              });
+            }
+          },
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ZhuqueDetectSheet(
+              chapterId: 'ch-quota',
+              chapterTitle: '第1章 实时额度测试',
+              fullText: _longSampleText(400),
+              detectorService: fakeService,
+            ),
+          ),
+        ),
+      );
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+
+      expect(find.text('官网剩余 17 次'), findsOneWidget);
+
+      await tester.tap(find.text('官网剩余 17 次'));
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+
+      expect(find.text('官网剩余 16 次'), findsOneWidget);
     });
 
     testWidgets('renders detection result, filters segments, and triggers de-AI callback', (
@@ -469,7 +554,12 @@ void main() {
       );
 
       await tester.tap(find.text('open'));
-      await tester.pumpAndSettle();
+      for (var i = 0; i < 8; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
 
       await tester.tap(find.text('开始检测（需手动验证）'));
       for (var i = 0; i < 10; i++) {
@@ -482,7 +572,7 @@ void main() {
 
       expect(find.text('78%'), findsOneWidget);
       expect(find.text('高AI浓度'), findsOneWidget);
-      expect(find.text('今日剩余 11 次'), findsOneWidget);
+      expect(find.text('官网剩余 11 次'), findsOneWidget);
       expect(find.text('全部 (3)'), findsOneWidget);
       expect(find.text('AI风险 (2)'), findsOneWidget);
       expect(find.text('高危AI (1)'), findsOneWidget);

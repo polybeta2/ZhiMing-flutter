@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:drift/drift.dart' show Value;
@@ -45,6 +46,39 @@ class _MemoryBlobStore extends BlobStore {
   @override
   Future<void> delete(String kind, String id) async {
     _data.remove(_key(kind, id));
+  }
+}
+
+class _FakeZhuqueQuotaWsConnection implements ZhuqueWsConnection {
+  final _ctrl = StreamController<String>.broadcast();
+  bool _closed = false;
+
+  @override
+  Stream<String> get messages => _ctrl.stream;
+
+  @override
+  bool get isClosed => _closed;
+
+  @override
+  void sendText(String payload) {
+    final decoded = jsonDecode(payload) as Map;
+    if (decoded.containsKey('fp')) {
+      unawaited(
+        Future<void>.microtask(() {
+          if (!_closed && !_ctrl.isClosed) {
+            _ctrl.add(jsonEncode({'status': 'success', 'availableUses': 9}));
+          }
+        }),
+      );
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    _closed = true;
+    if (!_ctrl.isClosed) {
+      await _ctrl.close();
+    }
   }
 }
 
@@ -785,6 +819,9 @@ void main() {
       '10. 腾讯朱雀 AI 检测按钮与结果面板在 375x667 下无溢出且可切换筛选',
       (tester) async {
         configureIPhone7(tester);
+        ZhuqueDetectorService.debugConnectorOverride =
+            (uri, headers) async => _FakeZhuqueQuotaWsConnection();
+        addTearDown(() => ZhuqueDetectorService.debugConnectorOverride = null);
         SharedPreferences.setMockInitialValues({});
         final db = AppDatabase(NativeDatabase.memory());
         final blobs = _MemoryBlobStore();
@@ -896,6 +933,7 @@ void main() {
           await flushAsyncAndPump(tester, rounds: 4);
 
           expect(find.byType(ZhuqueDetectSheet), findsOneWidget);
+          expect(find.text('官网剩余 9 次'), findsOneWidget);
           expect(find.text('72%'), findsOneWidget);
           expect(find.text('全部 (3)'), findsOneWidget);
 
