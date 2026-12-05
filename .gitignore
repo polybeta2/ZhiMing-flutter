@@ -49,3 +49,7 @@ app.*.map.json
 
 # Local AI session handoff notes
 HANDOFF.md
+
+# Build distribution outputs (keep dist/ directory only)
+/dist/*
+!/dist/.gitkeep

@@ -106,3 +106,12 @@ install(DIRECTORY "${PROJECT_BUILD_DIR}/${FLUTTER_ASSET_DIR_NAME}"
 install(FILES "${AOT_LIBRARY}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   CONFIGURATIONS Profile;Release
   COMPONENT Runtime)
+
+# Automatically mirror the complete Windows Release bundle into project-root dist/windows/
+set(DIST_WINDOWS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../dist/windows")
+install(CODE "
+  file(REMOVE_RECURSE \"${DIST_WINDOWS_DIR}\")
+  file(MAKE_DIRECTORY \"${DIST_WINDOWS_DIR}\")
+  file(GLOB _zm_release_items \"${CMAKE_INSTALL_PREFIX}/*\")
+  file(COPY \${_zm_release_items} DESTINATION \"${DIST_WINDOWS_DIR}\")
+" CONFIGURATIONS Release COMPONENT Runtime)

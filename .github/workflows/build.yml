@@ -49,15 +49,13 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build windows --release
-      - name: Package Windows ZIP
+      - name: Build & Package Windows into dist/
         shell: pwsh
-        run: |
-          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath ZhiMing-Windows-x64.zip
+        run: ./scripts/build_windows.ps1
       - uses: actions/upload-artifact@v7
         with:
           name: ZhiMing-Windows-x64
-          path: ZhiMing-Windows-x64.zip
+          path: dist/ZhiMing-Windows-x64.zip
 
   build-ios:
     name: Build iOS (Unsigned IPA for TrollStore / Sideload)
@@ -70,14 +68,86 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build ios --release --no-codesign
-      - name: Package Unsigned IPA
-        run: |
-          mkdir -p Payload
-          cp -R build/ios/iphoneos/Runner.app Payload/Runner.app
-          zip -qry ZhiMing-iOS.ipa Payload
-          rm -rf Payload
+      - name: Build & Package Unsigned iOS IPA into dist/
+        run: bash scripts/build_ios.sh
       - uses: actions/upload-artifact@v7
         with:
           name: ZhiMing-iOS-IPA
-          path: ZhiMing-iOS.ipa
+          path: dist/ZhiMing-iOS.ipa
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-ios]
+    if: ${{ !cancelled() && (needs.build-windows.result == 'success' || needs.build-ios.result == 'success') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Download Windows artifact into dist/
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: ZhiMing-Windows-x64
+          path: dist
+      - name: Download iOS IPA artifact into dist/
+        uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          name: ZhiMing-iOS-IPA
+          path: dist
+      - name: Create or Update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(dist/*.zip dist/*.ipa)
+          if [ ${#ASSETS[@]} -eq 0 ]; then
+            echo "Error: No built artifacts found in dist/" >&2
+            exit 1
+          fi
+
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+
+          WIN_STATUS="未包含"
+          IOS_STATUS="未包含"
+          [ -f dist/ZhiMing-Windows-x64.zip ] && WIN_STATUS="已附带 (\`ZhiMing-Windows-x64.zip\`)"
+          [ -f dist/ZhiMing-iOS.ipa ] && IOS_STATUS="已附带 (\`ZhiMing-iOS.ipa\`，未签名，适用于巨魔/TrollStore 或自签)"
+
+          NOTES=$(cat <<EOF
+          ### 织命 ZhiMing 构建发布
+
+          - **提交**：\`${SHORT_SHA}\` — ${COMMIT_MSG}
+          - **构建时间**：${BUILD_TIME}
+          - **Windows (x64)**：${WIN_STATUS}
+          - **iOS (Unsigned IPA)**：${IOS_STATUS}
+          EOF
+          )
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="织命 ZhiMing ${TAG}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$NOTES"
+            fi
+          else
+            TAG="latest"
+            TITLE="织命 ZhiMing 最新构建 (${SHORT_SHA})"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f "$TAG" "${GITHUB_SHA}"
+            git push -f origin "refs/tags/${TAG}"
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --prerelease
+              gh release upload "$TAG" "${ASSETS[@]}" --clobber
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$NOTES" --prerelease
+            fi
+          fi
