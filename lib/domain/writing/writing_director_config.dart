@@ -19,6 +19,16 @@ enum ProseCameraMode {
     key: 'pure_sensory',
     label: '纯五感写实',
     description: '强压心理旁白与主观评判，所有情绪与张力完全交给可见的物理动作与五感细节承载。',
+  ),
+  groundedRealism(
+    key: 'grounded_realism',
+    label: '真实感',
+    description: '五感白描与物品质感优先、去欧化自然中文语序、心理融于日常停顿与动作，不贴情绪标签。',
+  ),
+  webNovelNatural(
+    key: 'web_novel_natural',
+    label: '网文自然流',
+    description: '现代白话短平快节奏，多动词与对话推进，少播音腔与四字成语堆砌，爽点与钩子干脆利落。',
   );
 
   const ProseCameraMode({
@@ -85,6 +95,7 @@ class WritingDirectorConfig {
     this.strictAntiOmniscience = false,
     this.deepPreWriteThinking = false,
     this.trackOffscreenBeats = false,
+    this.deepseekAntiAiCraft = false,
     this.r18StylePreset = R18StylePreset.gentleDetail,
     this.r18StrictOutlineGate = true,
     this.r18IntimateDialogue = false,
@@ -97,6 +108,7 @@ class WritingDirectorConfig {
   final bool strictAntiOmniscience;
   final bool deepPreWriteThinking;
   final bool trackOffscreenBeats;
+  final bool deepseekAntiAiCraft;
 
   // 以下仅在 novel.r18Enabled == true 时生效
   final R18StylePreset r18StylePreset;
@@ -111,6 +123,7 @@ class WritingDirectorConfig {
       strictAntiOmniscience ||
       deepPreWriteThinking ||
       trackOffscreenBeats ||
+      deepseekAntiAiCraft ||
       r18Enabled;
 
   /// 用于编辑器弹窗与自动撰写面板展示的精简生效标签列表。
@@ -123,6 +136,7 @@ class WritingDirectorConfig {
     if (strictAntiOmniscience) labels.add('严守防全知');
     if (deepPreWriteThinking) labels.add('深度导演推演');
     if (trackOffscreenBeats) labels.add('场外暗线');
+    if (deepseekAntiAiCraft) labels.add('DeepSeek去味');
     if (r18Enabled) {
       labels.add('R18·${r18StylePreset.label}');
       if (r18StrictOutlineGate) labels.add('防日常发情');
@@ -139,6 +153,7 @@ class WritingDirectorConfig {
     bool? strictAntiOmniscience,
     bool? deepPreWriteThinking,
     bool? trackOffscreenBeats,
+    bool? deepseekAntiAiCraft,
     R18StylePreset? r18StylePreset,
     bool? r18StrictOutlineGate,
     bool? r18IntimateDialogue,
@@ -152,6 +167,7 @@ class WritingDirectorConfig {
           strictAntiOmniscience ?? this.strictAntiOmniscience,
       deepPreWriteThinking: deepPreWriteThinking ?? this.deepPreWriteThinking,
       trackOffscreenBeats: trackOffscreenBeats ?? this.trackOffscreenBeats,
+      deepseekAntiAiCraft: deepseekAntiAiCraft ?? this.deepseekAntiAiCraft,
       r18StylePreset: r18StylePreset ?? this.r18StylePreset,
       r18StrictOutlineGate: r18StrictOutlineGate ?? this.r18StrictOutlineGate,
       r18IntimateDialogue: r18IntimateDialogue ?? this.r18IntimateDialogue,
@@ -166,6 +182,7 @@ class WritingDirectorConfig {
     'strictAntiOmniscience': strictAntiOmniscience,
     'deepPreWriteThinking': deepPreWriteThinking,
     'trackOffscreenBeats': trackOffscreenBeats,
+    'deepseekAntiAiCraft': deepseekAntiAiCraft,
     'r18StylePreset': r18StylePreset.key,
     'r18StrictOutlineGate': r18StrictOutlineGate,
     'r18IntimateDialogue': r18IntimateDialogue,
@@ -180,6 +197,7 @@ class WritingDirectorConfig {
       strictAntiOmniscience: json['strictAntiOmniscience'] == true,
       deepPreWriteThinking: json['deepPreWriteThinking'] == true,
       trackOffscreenBeats: json['trackOffscreenBeats'] == true,
+      deepseekAntiAiCraft: json['deepseekAntiAiCraft'] == true,
       r18StylePreset: R18StylePreset.fromKey(
         json['r18StylePreset']?.toString(),
       ),
@@ -198,6 +216,7 @@ class WritingDirectorConfig {
       other.strictAntiOmniscience == strictAntiOmniscience &&
       other.deepPreWriteThinking == deepPreWriteThinking &&
       other.trackOffscreenBeats == trackOffscreenBeats &&
+      other.deepseekAntiAiCraft == deepseekAntiAiCraft &&
       other.r18StylePreset == r18StylePreset &&
       other.r18StrictOutlineGate == r18StrictOutlineGate &&
       other.r18IntimateDialogue == r18IntimateDialogue;
@@ -211,6 +230,7 @@ class WritingDirectorConfig {
     strictAntiOmniscience,
     deepPreWriteThinking,
     trackOffscreenBeats,
+    deepseekAntiAiCraft,
     r18StylePreset,
     r18StrictOutlineGate,
     r18IntimateDialogue,

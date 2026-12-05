@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/database/novel_repository.dart';
@@ -20,6 +19,7 @@ import '../../core/prompts/prompt_limits.dart';
 import '../../core/prompts/prompt_templates.dart';
 import '../../core/security/api_key_vault.dart';
 import '../../core/storage/blob_store.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/utils/prompt_guard.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -133,24 +133,11 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 不取消后台进行中的请求：切页或返回书架后允许流式生成继续运行并自动落库。
     _progress.dispose();
     _inputCtrl.dispose();
     _scrollCtrl.dispose();
-    unawaited(_disableWakelockSafely());
     super.dispose();
-  }
-
-  Future<void> _enableWakelockSafely() async {
-    try {
-      await WakelockPlus.enable();
-    } catch (_) {}
-  }
-
-  Future<void> _disableWakelockSafely() async {
-    try {
-      await WakelockPlus.disable();
-    } catch (_) {}
   }
 
   Future<ChatThread> _ensureThread(
@@ -375,6 +362,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
   Future<String?> _appendMessage(
     String role,
     String content, {
+    AppDatabase? db,
     String? thinkingText,
     double thinkingSeconds = 0,
     UsageReport? usage,
@@ -393,18 +381,17 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     if (toolTraces != null && toolTraces.isNotEmpty) {
       _messageToolTraces[id] = toolTraces;
     }
-    await ref
-        .read(appDatabaseProvider)
-        .insertChatMessage(
-          ChatMessagesCompanion.insert(
-            id: id,
-            threadId: thread.id,
-            role: role,
-            content: content.trim(),
-            createdAt: DateTime.now(),
-          ),
-        );
-    _scrollToBottom();
+    final AppDatabase targetDb = db ?? ref.read(appDatabaseProvider);
+    await targetDb.insertChatMessage(
+      ChatMessagesCompanion.insert(
+        id: id,
+        threadId: thread.id,
+        role: role,
+        content: content.trim(),
+        createdAt: DateTime.now(),
+      ),
+    );
+    if (mounted) _scrollToBottom();
     return id;
   }
 
@@ -420,13 +407,15 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     });
   }
 
-  Future<void> _persistCreationState() async {
+  Future<void> _persistCreationState({AppDatabase? db}) async {
     final thread = _thread;
     final engine = _engine;
     if (thread == null || engine == null) return;
-    await ref
-        .read(appDatabaseProvider)
-        .saveCreationCache(thread.id, jsonEncode(engine.state.toJson()));
+    final AppDatabase targetDb = db ?? ref.read(appDatabaseProvider);
+    await targetDb.saveCreationCache(
+      thread.id,
+      jsonEncode(engine.state.toJson()),
+    );
   }
 
   // ---- 发送消息路由 ----
@@ -477,6 +466,18 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     }
   }
 
+  static String _creationKindLabel(CreationStreamKind kind) {
+    return switch (kind) {
+      CreationStreamKind.clarify => '创作澄清',
+      CreationStreamKind.structure => '规划卷章结构',
+      CreationStreamKind.foundation => '生成世界观与设定蓝图',
+      CreationStreamKind.revise => '修订蓝图设定',
+      CreationStreamKind.volumeBatch => '批量生成卷纲',
+      CreationStreamKind.chapterNames => '生成章节标题',
+      CreationStreamKind.chapterBatch => '批量生成章细纲',
+    };
+  }
+
   Future<void> _runCreationStream(
     CreationStreamKind kind, {
     String? feedback,
@@ -485,226 +486,333 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
     final provider = _activeProvider;
     final engine = _engine;
     if (provider == null || engine == null || _streaming) return;
-
-    final repo = ref.read(novelRepositoryProvider);
-    final bundle = await repo.loadBundle(widget.novelId);
-    if (bundle == null) return;
-    final lib = ref.read(promptLibraryProvider);
-
-    // 补充约束：增量前情锚点 + 智能标签命中 + R18 + 文风对齐
-    final supplements = <String>[];
-    if (engine.state.isExpansion &&
-        engine.state.existingBookAnchor.trim().isNotEmpty &&
-        kind != CreationStreamKind.volumeBatch &&
-        kind != CreationStreamKind.chapterBatch) {
-      supplements.add(engine.state.existingBookAnchor.trim());
-    }
-    final enabledTags = decodeStringList(bundle.novel.enabledTagIdsJson);
-    final tagSup = lib.matchedSupplement(enabledTags, engine.state.brief);
-    if (tagSup != null) supplements.add(tagSup);
-    if (bundle.novel.r18Enabled) {
-      supplements.add(await lib.r18Supplement(engine.state.brief));
-    }
-    final styleCard = await widget.resolveStyleCard?.call(bundle);
-    if (styleCard != null && styleCard.isNotEmpty) {
-      supplements.add('【文风档案对齐】\n规划 style_guide 与叙事基调时须与以下文风档案保持一致：\n$styleCard');
-    }
-    final supplement = supplements.isEmpty ? null : supplements.join('\n\n');
-    final sourceCtx = await widget.resolveSourceContext?.call(bundle);
-
-    final batchHistoryBudget = (provider.contextBudgetChars * 0.6)
-        .round()
-        .clamp(60000, 300000);
-    var batchTargets = const <String>[];
-
-    List<LLMMessage> msgs;
-    switch (kind) {
-      case CreationStreamKind.clarify:
-        msgs = PromptTemplates.creationClarify(
-          library: lib,
-          brief: engine.state.brief,
-          qaHistory: engine.state.qaText,
-          supplement: supplement,
-          sourceContext: sourceCtx,
-        );
-      case CreationStreamKind.structure:
-        msgs = PromptTemplates.creationStructure(
-          library: lib,
-          brief: engine.state.brief,
-          qaHistory: engine.state.qaText,
-          feedback: feedback,
-          supplement: supplement,
-          sourceContext: sourceCtx,
-        );
-      case CreationStreamKind.foundation:
-        msgs = PromptTemplates.creationFoundation(
-          library: lib,
-          brief: engine.state.brief,
-          qaHistory: engine.state.qaText,
-          structureJson: engine.state.proposal?.toPrettyJson() ?? '{}',
-          feedback: feedback,
-          supplement: supplement,
-          sourceContext: sourceCtx,
-        );
-      case CreationStreamKind.revise:
-        msgs = PromptTemplates.creationRevise(
-          library: lib,
-          blueprintJson: engine.state.blueprint?.toPrettyJson() ?? '{}',
-          feedback: feedback ?? '',
-          supplement: supplement,
-        );
-      case CreationStreamKind.volumeBatch:
-        final targets = engine.pendingVolumes(engine.state.volumesPerBatch);
-        if (targets.isEmpty) return;
-        batchTargets = targets;
-        msgs = PromptTemplates.creationVolumeBatch(
-          library: lib,
-          staticContext: engine.staticBatchContext(
-            sourceWindow: sourceCtx,
-            excludeAddedInPhase: 'volumeBatch',
-          ),
-          context: engine.dynamicVolumeBatchContext(
-            targets,
-            maxHistoryChars: batchHistoryBudget,
-          ),
-          targets: targets,
-          supplement: supplement,
-        );
-      case CreationStreamKind.chapterNames:
-        final bp = engine.state.blueprint;
-        if (bp == null ||
-            chapterNameVolIdx < 0 ||
-            chapterNameVolIdx >= bp.volumes.length) {
-          return;
-        }
-        final vol = bp.volumes[chapterNameVolIdx];
-        final ctx =
-            '【书名】${bp.titleSuggestion ?? ''}\n【梗概】${bp.synopsis ?? ''}\n【目标卷】${vol.name ?? '本卷'}（本章数：${vol.chapters.length}）';
-        msgs = PromptTemplates.creationChapterNames(
-          library: lib,
-          context: ctx,
-          supplement: supplement,
-        );
-      case CreationStreamKind.chapterBatch:
-        final targets = engine.pendingChapters(engine.state.chaptersPerBatch);
-        if (targets.isEmpty) return;
-        batchTargets = targets;
-        msgs = PromptTemplates.creationChapterBatch(
-          library: lib,
-          staticContext: engine.staticBatchContext(
-            sourceWindow: sourceCtx,
-            includeFullVolumeOutlines: true,
-            excludeAddedInPhase: 'chapterBatch',
-          ),
-          context: engine.dynamicChapterBatchContext(
-            targets,
-            maxHistoryChars: batchHistoryBudget,
-          ),
-          targets: targets,
-          supplement: supplement,
-        );
-    }
-
-    msgs = PromptTemplates.applyingExtra(provider.systemPromptExtra, msgs);
-    if (!mounted) return;
-    if (!await PromptGuard.authorize(
-      context,
-      totalChars: msgs.totalContentChars,
-    )) {
+    final taskKey = 'assistant:${widget.novelId}';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
       return;
     }
 
+    final repo = ref.read(novelRepositoryProvider);
+    final db = ref.read(appDatabaseProvider);
+    final lib = ref.read(promptLibraryProvider);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final novelId = widget.novelId;
+    final effort = _sessionEffort;
+    final resolveStyle = widget.resolveStyleCard;
+    final resolveSource = widget.resolveSourceContext;
+
+    Future<List<LLMMessage>?> prepareMessages(
+      CreationStreamKind stepKind, {
+      String? stepFeedback,
+      int stepVolIdx = -1,
+      required bool checkGuard,
+      required void Function(List<String> targets) setTargets,
+    }) async {
+      final bundle = await repo.loadBundle(novelId);
+      if (bundle == null) return null;
+
+      final supplements = <String>[];
+      if (engine.state.isExpansion &&
+          engine.state.existingBookAnchor.trim().isNotEmpty &&
+          stepKind != CreationStreamKind.volumeBatch &&
+          stepKind != CreationStreamKind.chapterBatch) {
+        supplements.add(engine.state.existingBookAnchor.trim());
+      }
+      final enabledTags = decodeStringList(bundle.novel.enabledTagIdsJson);
+      final tagSup = lib.matchedSupplement(enabledTags, engine.state.brief);
+      if (tagSup != null) supplements.add(tagSup);
+      if (bundle.novel.r18Enabled) {
+        supplements.add(await lib.r18Supplement(engine.state.brief));
+      }
+      final styleCard = await resolveStyle?.call(bundle);
+      if (styleCard != null && styleCard.isNotEmpty) {
+        supplements.add('【文风档案对齐】\n规划 style_guide 与叙事基调时须与以下文风档案保持一致：\n$styleCard');
+      }
+      final supplement = supplements.isEmpty ? null : supplements.join('\n\n');
+      final sourceCtx = await resolveSource?.call(bundle);
+
+      final batchHistoryBudget = (provider.contextBudgetChars * 0.6)
+          .round()
+          .clamp(60000, 300000);
+      var batchTargets = const <String>[];
+
+      List<LLMMessage> msgs;
+      switch (stepKind) {
+        case CreationStreamKind.clarify:
+          msgs = PromptTemplates.creationClarify(
+            library: lib,
+            brief: engine.state.brief,
+            qaHistory: engine.state.qaText,
+            supplement: supplement,
+            sourceContext: sourceCtx,
+          );
+        case CreationStreamKind.structure:
+          msgs = PromptTemplates.creationStructure(
+            library: lib,
+            brief: engine.state.brief,
+            qaHistory: engine.state.qaText,
+            feedback: stepFeedback,
+            supplement: supplement,
+            sourceContext: sourceCtx,
+          );
+        case CreationStreamKind.foundation:
+          msgs = PromptTemplates.creationFoundation(
+            library: lib,
+            brief: engine.state.brief,
+            qaHistory: engine.state.qaText,
+            structureJson: engine.state.proposal?.toPrettyJson() ?? '{}',
+            feedback: stepFeedback,
+            supplement: supplement,
+            sourceContext: sourceCtx,
+          );
+        case CreationStreamKind.revise:
+          msgs = PromptTemplates.creationRevise(
+            library: lib,
+            blueprintJson: engine.state.blueprint?.toPrettyJson() ?? '{}',
+            feedback: stepFeedback ?? '',
+            supplement: supplement,
+          );
+        case CreationStreamKind.volumeBatch:
+          final targets = engine.pendingVolumes(engine.state.volumesPerBatch);
+          if (targets.isEmpty) return null;
+          batchTargets = targets;
+          msgs = PromptTemplates.creationVolumeBatch(
+            library: lib,
+            staticContext: engine.staticBatchContext(
+              sourceWindow: sourceCtx,
+              excludeAddedInPhase: 'volumeBatch',
+            ),
+            context: engine.dynamicVolumeBatchContext(
+              targets,
+              maxHistoryChars: batchHistoryBudget,
+            ),
+            targets: targets,
+            supplement: supplement,
+          );
+        case CreationStreamKind.chapterNames:
+          final bp = engine.state.blueprint;
+          if (bp == null ||
+              stepVolIdx < 0 ||
+              stepVolIdx >= bp.volumes.length) {
+            return null;
+          }
+          final vol = bp.volumes[stepVolIdx];
+          final ctx =
+              '【书名】${bp.titleSuggestion ?? ''}\n【梗概】${bp.synopsis ?? ''}\n【目标卷】${vol.name ?? '本卷'}（本章数：${vol.chapters.length}）';
+          msgs = PromptTemplates.creationChapterNames(
+            library: lib,
+            context: ctx,
+            supplement: supplement,
+          );
+        case CreationStreamKind.chapterBatch:
+          final targets = engine.pendingChapters(engine.state.chaptersPerBatch);
+          if (targets.isEmpty) return null;
+          batchTargets = targets;
+          msgs = PromptTemplates.creationChapterBatch(
+            library: lib,
+            staticContext: engine.staticBatchContext(
+              sourceWindow: sourceCtx,
+              includeFullVolumeOutlines: true,
+              excludeAddedInPhase: 'chapterBatch',
+            ),
+            context: engine.dynamicChapterBatchContext(
+              targets,
+              maxHistoryChars: batchHistoryBudget,
+            ),
+            targets: targets,
+            supplement: supplement,
+          );
+      }
+
+      setTargets(batchTargets);
+      msgs = PromptTemplates.applyingExtra(provider.systemPromptExtra, msgs);
+      if (checkGuard && mounted) {
+        if (!await PromptGuard.authorize(
+          context,
+          totalChars: msgs.totalContentChars,
+        )) {
+          return null;
+        }
+      }
+      return msgs;
+    }
+
+    var firstTargets = const <String>[];
+    final firstMsgs = await prepareMessages(
+      kind,
+      stepFeedback: feedback,
+      stepVolIdx: chapterNameVolIdx,
+      checkGuard: true,
+      setTargets: (t) => firstTargets = t,
+    );
+    if (firstMsgs == null) return;
+    if (!mounted) return;
+
+    final cancel = CancelToken();
+    _cancel = cancel;
     setState(() {
       _streaming = true;
       _error = null;
       _streamingBuffer = '';
     });
-    _cancel = CancelToken();
     _progress.begin();
-    await _enableWakelockSafely();
 
-    final raw = StringBuffer();
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _sessionEffort,
-      );
-      await for (final ev in client.streamChat(
-        msgs,
-        config: GenerationConfig(
-          temperature: provider.temperature,
-          maxTokens: provider.maxTokens,
-          enablePromptCacheControl: true,
-        ),
-        cancelToken: _cancel,
-      )) {
-        _progress.handle(ev);
-        if (ev is ContentDelta) raw.write(ev.text);
-      }
-      if (_cancel?.isCancelled ?? false) return;
+    final doneCompleter = Completer<void>();
+    taskCenter.startTask(
+      key: taskKey,
+      title: _isArcExpansion ? '新卷增量共创' : '立项共创助手',
+      detail: '正在${_creationKindLabel(kind)}…',
+      novelId: novelId,
+      targetSection: 3,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        Future<void> executeStep(
+          CreationStreamKind stepKind,
+          List<LLMMessage> msgs,
+          List<String> batchTargets, {
+          int stepVolIdx = -1,
+        }) async {
+          if (handle.isCancelled) return;
+          handle.update(detail: '正在${_creationKindLabel(stepKind)}…');
+          if (mounted) _progress.begin();
 
-      final turnUsage = _progress.lastCompletedUsage;
-      final turnThinking = _progress.lastCompletedReasoningText;
-      final turnThinkingSec = _progress.lastCompletedThinkingSeconds;
-      if (turnUsage != null) {
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
-                usage: turnUsage,
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          final raw = StringBuffer();
+          var turnThinkBuf = StringBuffer();
+          UsageReport? turnUsage;
+          await for (final ev in client.streamChat(
+            msgs,
+            config: GenerationConfig(
+              temperature: provider.temperature,
+              maxTokens: provider.maxTokens,
+              enablePromptCacheControl: true,
+            ),
+            cancelToken: handle.cancelToken,
+          )) {
+            if (mounted) _progress.handle(ev);
+            switch (ev) {
+              case StreamRetryReset():
+                raw.clear();
+                turnThinkBuf = StringBuffer();
+                turnUsage = null;
+                handle.update(
+                  detail:
+                      '${_creationKindLabel(stepKind)}（波动重试 ${ev.attempt}/${ev.maxRetries}）…',
+                );
+              case ContentDelta(:final text):
+                raw.write(text);
+              case ReasoningDelta(:final text):
+                turnThinkBuf.write(text);
+              case UsageReport():
+                turnUsage = ev;
+            }
+          }
+          if (handle.isCancelled) return;
+
+          final resolvedUsage =
+              turnUsage ?? (mounted ? _progress.lastCompletedUsage : null);
+          final resolvedThinking = turnThinkBuf.toString().trim().isNotEmpty
+              ? turnThinkBuf.toString().trim()
+              : (mounted ? _progress.lastCompletedReasoningText : '');
+          final resolvedThinkSec = mounted
+              ? _progress.lastCompletedThinkingSeconds
+              : 0.0;
+          if (resolvedUsage != null) {
+            unawaited(
+              ledger.recordUsage(
+                usage: resolvedUsage,
                 category: UsageCategory.assistant,
                 provider: provider,
-                novelId: widget.novelId,
-                effort: _sessionEffort,
+                novelId: novelId,
+                effort: effort,
               ),
-        );
-      }
+            );
+          }
 
-      final outcome = engine.settle(
-        kind: kind,
-        raw: raw.toString(),
-        chapterNameTargetIndex: chapterNameVolIdx,
-        expectedTargets: batchTargets,
-      );
-      await _persistCreationState();
+          final outcome = engine.settle(
+            kind: stepKind,
+            raw: raw.toString(),
+            chapterNameTargetIndex: stepVolIdx,
+            expectedTargets: batchTargets,
+          );
+          await _persistCreationState(db: db);
 
-      if (outcome.error != null) {
-        setState(() => _error = outcome.error);
-      }
-      if (outcome.message != null) {
-        await _appendMessage(
-          'assistant',
-          outcome.message!,
-          thinkingText: turnThinking,
-          thinkingSeconds: turnThinkingSec,
-          usage: turnUsage,
-        );
-      }
+          if (outcome.error != null && mounted) {
+            setState(() => _error = outcome.error);
+          }
+          if (outcome.message != null) {
+            await _appendMessage(
+              'assistant',
+              outcome.message!,
+              db: db,
+              thinkingText: resolvedThinking,
+              thinkingSeconds: resolvedThinkSec,
+              usage: resolvedUsage,
+            );
+          }
 
-      if (mounted) {
-        setState(() => _streaming = false);
-      }
-      _progress.finish();
-      await _disableWakelockSafely();
-      _scrollToBottom();
+          if (mounted) {
+            setState(() {});
+            _scrollToBottom();
+          }
 
-      if (outcome.nextStep == CreationNextStep.requestStructure) {
-        await _runCreationStream(CreationStreamKind.structure);
-      } else if (outcome.autoNext && mounted) {
-        await Future<void>.delayed(const Duration(seconds: 1));
-        if (mounted && engine.state.autoContinue) {
-          await _runCreationStream(kind);
+          if (outcome.nextStep == CreationNextStep.requestStructure) {
+            var nextTargets = const <String>[];
+            final nextMsgs = await prepareMessages(
+              CreationStreamKind.structure,
+              checkGuard: mounted,
+              setTargets: (t) => nextTargets = t,
+            );
+            if (nextMsgs != null) {
+              await executeStep(
+                CreationStreamKind.structure,
+                nextMsgs,
+                nextTargets,
+              );
+            }
+          } else if (outcome.autoNext &&
+              !handle.isCancelled &&
+              engine.state.autoContinue) {
+            await Future<void>.delayed(const Duration(seconds: 1));
+            if (!handle.isCancelled && engine.state.autoContinue) {
+              var nextTargets = const <String>[];
+              final nextMsgs = await prepareMessages(
+                stepKind,
+                checkGuard: mounted,
+                setTargets: (t) => nextTargets = t,
+              );
+              if (nextMsgs != null) {
+                await executeStep(stepKind, nextMsgs, nextTargets);
+              }
+            }
+          }
         }
-      }
-      return;
-    } catch (e) {
-      if (mounted) setState(() => _error = '请求失败：$e');
-    } finally {
-      _progress.finish();
-      await _disableWakelockSafely();
-      if (mounted) setState(() => _streaming = false);
-    }
+
+        try {
+          await executeStep(
+            kind,
+            firstMsgs,
+            firstTargets,
+            stepVolIdx: chapterNameVolIdx,
+          );
+        } catch (e) {
+          if (mounted) setState(() => _error = '请求失败：$e');
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _streaming = false);
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   Future<void> _confirmAndPersistBlueprint() async {
@@ -836,6 +944,13 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       return;
     }
 
+    final taskKey = 'assistant:${widget.novelId}';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
+      return;
+    }
+
+    final cancel = CancelToken();
+    _cancel = cancel;
     setState(() {
       _streaming = true;
       _error = null;
@@ -845,9 +960,15 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       _selectedPatchItemIds.clear();
       _expandedPatchItemIds.clear();
     });
-    _cancel = CancelToken();
     _progress.begin();
-    await _enableWakelockSafely();
+
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final db = ref.read(appDatabaseProvider);
+    final novelId = widget.novelId;
+    final effort = _sessionEffort;
+    final accessMode = _accessMode;
 
     final executor = AssistantToolExecutor(
       bundle: bundle,
@@ -855,136 +976,168 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
       resolveSourceContext: widget.resolveSourceContext,
     );
 
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _sessionEffort,
-      );
-      var activeMsgs = List<LLMMessage>.from(assembled.messages);
-      var finalText = '';
-      final thinkingParts = <String>[];
-      var totalThinkSec = 0.0;
-      UsageReport? lastTurnUsage;
-      final collectedTraces = <String>[];
+    final doneCompleter = Completer<void>();
+    taskCenter.startTask(
+      key: taskKey,
+      title: '写作助手对话《${bundle.novel.title}》',
+      detail: '思考并回复中…',
+      novelId: novelId,
+      targetSection: 3,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          var activeMsgs = List<LLMMessage>.from(assembled.messages);
+          var finalText = '';
+          final thinkingParts = <String>[];
+          var totalThinkSec = 0.0;
+          UsageReport? lastTurnUsage;
+          final collectedTraces = <String>[];
 
-      // 最多支持 4 轮本地工具查阅（zm-tool / 兼容 zm-search），双断点 KV Prefix Cache
-      for (var toolRound = 0; toolRound <= 4; toolRound++) {
-        if (toolRound > 0) _progress.begin();
-        final buf = StringBuffer();
-        await for (final ev in client.streamChat(
-          activeMsgs,
-          config: GenerationConfig(
-            temperature: provider.temperature,
-            maxTokens: provider.maxTokens,
-            enablePromptCacheControl: true,
-          ),
-          cancelToken: _cancel,
-        )) {
-          _progress.handle(ev);
-          if (ev is ContentDelta) {
-            buf.write(ev.text);
-            if (mounted) setState(() => _streamingBuffer = buf.toString());
-          }
-        }
-        final roundUsage = _progress.lastCompletedUsage;
-        if (roundUsage != null) {
-          lastTurnUsage = roundUsage;
-          unawaited(
-            ref
-                .read(tokenUsageLedgerProvider.notifier)
-                .recordUsage(
+          // 最多支持 4 轮本地工具查阅（zm-tool / 兼容 zm-search），双断点 KV Prefix Cache
+          for (var toolRound = 0; toolRound <= 4; toolRound++) {
+            if (toolRound > 0 && mounted) _progress.begin();
+            final buf = StringBuffer();
+            var roundThinkBuf = StringBuffer();
+            UsageReport? roundUsage;
+            await for (final ev in client.streamChat(
+              activeMsgs,
+              config: GenerationConfig(
+                temperature: provider.temperature,
+                maxTokens: provider.maxTokens,
+                enablePromptCacheControl: true,
+              ),
+              cancelToken: handle.cancelToken,
+            )) {
+              if (mounted) _progress.handle(ev);
+              switch (ev) {
+                case StreamRetryReset():
+                  buf.clear();
+                  roundThinkBuf = StringBuffer();
+                  roundUsage = null;
+                  if (mounted) setState(() => _streamingBuffer = '');
+                  handle.update(
+                    detail: '波动重试 ${ev.attempt}/${ev.maxRetries}…',
+                  );
+                case ContentDelta(:final text):
+                  buf.write(text);
+                  if (mounted) setState(() => _streamingBuffer = buf.toString());
+                case ReasoningDelta(:final text):
+                  roundThinkBuf.write(text);
+                case UsageReport():
+                  roundUsage = ev;
+              }
+            }
+            roundUsage ??= mounted ? _progress.lastCompletedUsage : null;
+            if (roundUsage != null) {
+              lastTurnUsage = roundUsage;
+              unawaited(
+                ledger.recordUsage(
                   usage: roundUsage,
                   category: UsageCategory.assistant,
                   provider: provider,
-                  novelId: widget.novelId,
-                  effort: _sessionEffort,
+                  novelId: novelId,
+                  effort: effort,
                 ),
-          );
-        }
-        if (_progress.lastCompletedReasoningText.trim().isNotEmpty) {
-          thinkingParts.add(_progress.lastCompletedReasoningText.trim());
-          totalThinkSec += _progress.lastCompletedThinkingSeconds;
-        }
-        if (_cancel?.isCancelled ?? false) return;
+              );
+            }
+            final thinkText = roundThinkBuf.toString().trim().isNotEmpty
+                ? roundThinkBuf.toString().trim()
+                : (mounted ? _progress.lastCompletedReasoningText.trim() : '');
+            if (thinkText.isNotEmpty) {
+              thinkingParts.add(thinkText);
+              if (mounted) totalThinkSec += _progress.lastCompletedThinkingSeconds;
+            }
+            if (handle.isCancelled) return;
 
-        final roundText = buf.toString().trim();
-        final toolCalls = AssistantToolProtocol.extractCalls(roundText);
-        if (toolCalls.isNotEmpty && toolRound < 4) {
-          if (mounted) {
-            setState(
-              () => _streamingBuffer =
-                  '正在本地查阅资料（第 ${toolRound + 1} 轮）…',
-            );
+            final roundText = buf.toString().trim();
+            final toolCalls = AssistantToolProtocol.extractCalls(roundText);
+            if (toolCalls.isNotEmpty && toolRound < 4) {
+              handle.update(detail: '正在本地查阅资料（第 ${toolRound + 1} 轮）…');
+              if (mounted) {
+                setState(
+                  () => _streamingBuffer =
+                      '正在本地查阅资料（第 ${toolRound + 1} 轮）…',
+                );
+              }
+              final toolRes = await executor.execute(toolCalls);
+              collectedTraces.addAll([
+                for (final label in toolRes.traceLabels)
+                  '$label（${toolRes.elapsedMs}ms）',
+              ]);
+              activeMsgs = AssistantPromptAssembler.appendToolRound(
+                activeMsgs,
+                assistantToolCallText: roundText,
+                toolEvidenceText: toolRes.output,
+              );
+              continue;
+            }
+            finalText = AssistantToolProtocol.stripToolBlocks(roundText);
+            break;
           }
-          final toolRes = await executor.execute(toolCalls);
-          collectedTraces.addAll([
-            for (final label in toolRes.traceLabels)
-              '$label（${toolRes.elapsedMs}ms）',
-          ]);
-          activeMsgs = AssistantPromptAssembler.appendToolRound(
-            activeMsgs,
-            assistantToolCallText: roundText,
-            toolEvidenceText: toolRes.output,
-          );
-          continue;
-        }
-        finalText = AssistantToolProtocol.stripToolBlocks(roundText);
-        break;
-      }
 
-      final mergedThinking = thinkingParts.join('\n\n---\n\n');
-      if (finalText.isNotEmpty) {
-        if (_accessMode == AssistantAccessMode.readWrite) {
-          final extracted = AssistantPatch.extract(finalText);
-          await _appendMessage(
-            'assistant',
-            extracted.cleanedText.isEmpty
-                ? '已生成设定/大纲变更提案，请审阅下方确认卡片：'
-                : extracted.cleanedText,
-            thinkingText: mergedThinking,
-            thinkingSeconds: totalThinkSec,
-            usage: lastTurnUsage,
-            toolTraces: collectedTraces,
-          );
-          if (extracted.patch != null) {
-            final latestBundle = await repo.loadBundle(widget.novelId);
-            if (latestBundle != null && mounted) {
-              final items = extracted.patch!.previewItems(latestBundle);
-              setState(() {
-                _pendingPatch = extracted.patch;
-                _pendingPatchItems = items;
-                _selectedPatchItemIds
-                  ..clear()
-                  ..addAll(items.where((e) => !e.isWarning).map((e) => e.id));
-                _expandedPatchItemIds.clear();
-              });
-              _scrollToBottom();
+          final mergedThinking = thinkingParts.join('\n\n---\n\n');
+          if (finalText.isNotEmpty) {
+            if (accessMode == AssistantAccessMode.readWrite) {
+              final extracted = AssistantPatch.extract(finalText);
+              await _appendMessage(
+                'assistant',
+                extracted.cleanedText.isEmpty
+                    ? '已生成设定/大纲变更提案，请审阅下方确认卡片：'
+                    : extracted.cleanedText,
+                db: db,
+                thinkingText: mergedThinking,
+                thinkingSeconds: totalThinkSec,
+                usage: lastTurnUsage,
+                toolTraces: collectedTraces,
+              );
+              if (extracted.patch != null) {
+                final latestBundle = await repo.loadBundle(novelId);
+                if (latestBundle != null && mounted) {
+                  final items = extracted.patch!.previewItems(latestBundle);
+                  setState(() {
+                    _pendingPatch = extracted.patch;
+                    _pendingPatchItems = items;
+                    _selectedPatchItemIds
+                      ..clear()
+                      ..addAll(items.where((e) => !e.isWarning).map((e) => e.id));
+                    _expandedPatchItemIds.clear();
+                  });
+                  _scrollToBottom();
+                }
+              }
+            } else {
+              await _appendMessage(
+                'assistant',
+                finalText,
+                db: db,
+                thinkingText: mergedThinking,
+                thinkingSeconds: totalThinkSec,
+                usage: lastTurnUsage,
+                toolTraces: collectedTraces,
+              );
             }
           }
-        } else {
-          await _appendMessage(
-            'assistant',
-            finalText,
-            thinkingText: mergedThinking,
-            thinkingSeconds: totalThinkSec,
-            usage: lastTurnUsage,
-            toolTraces: collectedTraces,
-          );
+        } catch (e) {
+          if (mounted) setState(() => _error = '助手请求失败：$e');
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() {
+              _streaming = false;
+              _streamingBuffer = '';
+            });
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
         }
-      }
-    } catch (e) {
-      if (mounted) setState(() => _error = '助手请求失败：$e');
-    } finally {
-      _progress.finish();
-      await _disableWakelockSafely();
-      if (mounted) {
-        setState(() {
-          _streaming = false;
-          _streamingBuffer = '';
-        });
-      }
-    }
+      },
+    );
+    await doneCompleter.future;
   }
 
   Future<void> _applyPatch() async {
@@ -1171,12 +1324,27 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
         unawaited(_openArcExpansion());
       }
     });
+    ref.listen<List<BackgroundAiTask>>(aiTaskCenterProvider, (prev, next) {
+      final key = 'assistant:${widget.novelId}';
+      final wasRunning =
+          prev?.where((t) => t.key == key).firstOrNull?.isRunning ?? false;
+      final nowTask = next.where((t) => t.key == key).firstOrNull;
+      if (wasRunning && nowTask != null && !nowTask.isRunning && !_streaming) {
+        unawaited(_initThread());
+      }
+    });
 
     if (_loading) return const Center(child: CircularProgressIndicator());
     final thread = _thread;
     if (thread == null) return const SizedBox.shrink();
 
     final db = ref.watch(appDatabaseProvider);
+    final tasks = ref.watch(aiTaskCenterProvider);
+    final bgTask = tasks
+        .where((t) => t.key == 'assistant:${widget.novelId}')
+        .firstOrNull;
+    final bgRunning = bgTask != null && bgTask.isRunning;
+    final isBusy = _streaming || bgRunning;
     final activeProvider = _sessionProvider ?? ref.watch(defaultProviderProvider);
     final cs = Theme.of(context).colorScheme;
     final media = MediaQuery.of(context);
@@ -1244,7 +1412,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                               style: TextStyle(fontSize: 12),
                             ),
                             visualDensity: VisualDensity.compact,
-                            onPressed: _streaming ? null : _switchToWritingThread,
+                            onPressed: isBusy ? null : _switchToWritingThread,
                           ),
                           const SizedBox(width: 6),
                         ] else if (!_isCreation) ...[
@@ -1262,7 +1430,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                               style: const TextStyle(fontSize: 12),
                             ),
                             visualDensity: VisualDensity.compact,
-                            onPressed: _streaming ? null : _openArcExpansion,
+                            onPressed: isBusy ? null : _openArcExpansion,
                           ),
                           const SizedBox(width: 6),
                         ],
@@ -1312,7 +1480,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       ? VisualDensity.compact
                       : VisualDensity.standard,
                   icon: const Icon(Icons.delete_outline, size: 20),
-                  onPressed: _streaming ? null : _discardArcExpansion,
+                  onPressed: isBusy ? null : _discardArcExpansion,
                 )
               else if (!_isCreation)
                 IconButton(
@@ -1365,7 +1533,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       _engine!.state.proposal != null)
                     StructureProposalCard(
                       proposal: _engine!.state.proposal!,
-                      busy: _streaming,
+                      busy: isBusy,
                       onConfirm: () =>
                           _runCreationStream(CreationStreamKind.foundation),
                     ),
@@ -1375,7 +1543,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                     BlueprintActionPanel(
                       state: _engine!.state,
                       progress: _engine!.outlineProgress,
-                      busy: _streaming,
+                      busy: isBusy,
                       isExpansion: _isArcExpansion,
                       onGenerateVolumeBatch: () =>
                           _runCreationStream(CreationStreamKind.volumeBatch),
@@ -1485,7 +1653,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
           ),
         ),
 
-        if (_streaming || _error != null)
+        if (_streaming || bgRunning || _error != null)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
             child: Center(
@@ -1498,6 +1666,58 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                     Row(
                       children: [
                         if (_streaming) StreamingStatusChip(tracker: _progress),
+                        if (!_streaming && bgRunning)
+                          Expanded(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              decoration: BoxDecoration(
+                                color: cs.primaryContainer.withValues(
+                                  alpha: 0.45,
+                                ),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Row(
+                                children: [
+                                  SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      bgTask.detail.isEmpty
+                                          ? '${bgTask.title}后台生成中…'
+                                          : bgTask.detail,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                  ),
+                                  TextButton(
+                                    style: const ButtonStyle(
+                                      visualDensity: VisualDensity.compact,
+                                    ),
+                                    onPressed: () {
+                                      ref
+                                          .read(aiTaskCenterProvider.notifier)
+                                          .cancelByKey(bgTask.key);
+                                      if (_engine != null) {
+                                        _engine!.state.autoContinue = false;
+                                      }
+                                    },
+                                    child: const Text('停止'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         if (_error != null)
                           Expanded(
                             child: Text(
@@ -1541,7 +1761,7 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                       _QuickActionChip(
                         icon: Icons.layers_outlined,
                         label: '查卷纲',
-                        onPressed: _streaming ? null : _pickVolumeToQuote,
+                        onPressed: isBusy ? null : _pickVolumeToQuote,
                       ),
                       const SizedBox(width: 6),
                       _QuickActionChip(
@@ -1634,12 +1854,18 @@ class _AssistantChatViewState extends ConsumerState<AssistantChatView> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  if (_streaming)
+                  if (isBusy)
                     IconButton.filledTonal(
                       tooltip: '停止生成',
                       icon: const Icon(Icons.stop_rounded),
                       onPressed: () {
-                        _cancel?.cancel();
+                        if (_streaming) {
+                          _cancel?.cancel();
+                        } else if (bgTask != null) {
+                          ref
+                              .read(aiTaskCenterProvider.notifier)
+                              .cancelByKey(bgTask.key);
+                        }
                         if (_engine != null) {
                           _engine!.state.autoContinue = false;
                         }

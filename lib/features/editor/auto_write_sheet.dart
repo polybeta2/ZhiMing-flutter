@@ -4,7 +4,6 @@ import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/database/novel_repository.dart';
@@ -12,11 +11,11 @@ import '../../core/llm/llm_types.dart';
 import '../../core/llm/provider_client_factory.dart';
 import '../../core/llm/stream_progress.dart';
 import '../../core/llm/token_usage_ledger.dart';
-import '../../core/platform/background_keep_alive.dart';
 import '../../core/prompts/prompt_library.dart';
 import '../../core/prompts/prompt_limits.dart';
 import '../../core/prompts/prompt_templates.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/widgets/effort_selector_bar.dart';
 import '../../core/widgets/streaming_status_chip.dart';
@@ -63,22 +62,9 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 后台撰写任务交由全局 AiTaskCenter 托管，关闭弹窗或退出书架不中断撰写
     _progress.dispose();
-    unawaited(_disableWakelockSafely());
     super.dispose();
-  }
-
-  Future<void> _enableWakelockSafely() async {
-    try {
-      await WakelockPlus.enable();
-    } catch (_) {}
-  }
-
-  Future<void> _disableWakelockSafely() async {
-    try {
-      await WakelockPlus.disable();
-    } catch (_) {}
   }
 
   Future<void> _start() async {
@@ -141,329 +127,415 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
       _total = targets.length;
       _completed.clear();
     });
-    _cancel = CancelToken();
-    await _enableWakelockSafely();
-    await BackgroundKeepAliveService.instance.acquire();
+    final cancel = CancelToken();
+    _cancel = cancel;
 
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final db = ref.read(appDatabaseProvider);
     final lib = ref.read(promptLibraryProvider);
     final directorCfg = await WritingDirectorStore.load(widget.novelId);
+    final novelId = widget.novelId;
+    final resolveStyle = widget.resolveStyleCard;
+    final resolveSource = widget.resolveSourceWindow;
+    final wordTarget = _wordTarget;
+    final effort = _effort;
+    final antiAiInline = _antiAIInline;
+    final enableFactGate = _enableFactReviewGate;
     final config = GenerationConfig(
       temperature: provider.temperature,
       maxTokens: provider.maxTokens,
       enablePromptCacheControl: true,
     );
 
-    try {
-      for (final item in targets) {
-        if (_cancel?.isCancelled ?? false) break;
-        // 每章重读最新 bundle（确保拿到上一章刚落盘的正文与摘要）
-        bundle = await repo.loadBundle(widget.novelId);
-        if (bundle == null) break;
-        final freshCh = bundle.allChaptersInOrder
-            .where((c) => c.chapter.id == item.chapter.id)
-            .firstOrNull;
-        if (freshCh == null) continue;
+    final doneCompleter = Completer<void>();
+    taskCenter.startTask(
+      key: 'autowrite:$novelId',
+      title: '自动撰写《${bundle.novel.title}》',
+      detail: '准备撰写 ${targets.length} 章…',
+      novelId: novelId,
+      targetSection: 0,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        var doneCount = 0;
+        final totalCount = targets.length;
+        try {
+          for (final item in targets) {
+            if (handle.isCancelled) break;
+            final currentBundle = await repo.loadBundle(novelId);
+            if (currentBundle == null) break;
+            bundle = currentBundle;
+            final freshCh = currentBundle.allChaptersInOrder
+                .where((c) => c.chapter.id == item.chapter.id)
+                .firstOrNull;
+            if (freshCh == null) continue;
 
-        setState(() => _status = '撰写《${freshCh.chapter.title}》…');
-
-        // 1) 组装上下文（修复原版 B3：空章 R18 语言探测回退到细纲/梗概）
-        String? r18Text;
-        if (bundle.novel.r18Enabled) {
-          final sample = (freshCh.chapter.detailedOutline ?? '').isNotEmpty
-              ? freshCh.chapter.detailedOutline!
-              : bundle.novel.synopsis;
-          r18Text = await lib.r18Supplement(sample);
-        }
-        final styleCard = await widget.resolveStyleCard?.call(bundle);
-        final sourceWindow = await widget.resolveSourceWindow?.call(
-          bundle,
-          freshCh,
-        );
-        final antiAiText = _antiAIInline
-            ? lib.resolvedText(PromptID.antiAIInline)
-            : null;
-        final directorBlock = WritingDirectorComposer.composeStaticBlock(
-          directorCfg,
-          r18Enabled: bundle.novel.r18Enabled,
-          library: lib,
-        );
-        final budget = PromptTemplates.adjustedInputBudget(
-          provider.contextBudgetChars,
-          [
-            r18Text,
-            styleCard,
-            antiAiText,
-            directorBlock.isEmpty ? null : directorBlock,
-            provider.systemPromptExtra,
-          ],
-        );
-        final ctx = ContextBuilder.buildContinueContext(
-          chapter: freshCh,
-          bundle: bundle,
-          budgetChars: budget,
-          styleCard: styleCard,
-          sourceWindow: sourceWindow,
-          directorConfig: directorCfg,
-          promptLibrary: lib,
-        );
-        final writeMsgs = PromptTemplates.writing(
-          library: lib,
-          invariantExtras: [provider.systemPromptExtra, antiAiText, r18Text],
-          staticContext: ctx.staticPrefix,
-          renderedContext: ctx.dynamicSuffix.isNotEmpty
-              ? ctx.dynamicSuffix
-              : ctx.rendered,
-          wordTarget: _wordTarget,
-        );
-
-        _progress.begin();
-        final draftBuf = StringBuffer();
-        await for (final ev in client.streamChat(
-          writeMsgs,
-          config: config,
-          cancelToken: _cancel,
-        )) {
-          _progress.handle(ev);
-          if (ev is ContentDelta) draftBuf.write(ev.text);
-        }
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
-                usage: _progress.lastCompletedUsage,
-                category: UsageCategory.writing,
-                provider: provider,
-                novelId: widget.novelId,
-                chapterId: freshCh.chapter.id,
-                chapterTitle: freshCh.chapter.title,
-                effort: _effort,
-              ),
-        );
-        if (_cancel?.isCancelled ?? false) break;
-
-        var draft = draftBuf.toString().trim();
-        if (draft.length < 200) {
-          setState(
-            () => _error =
-                '《${freshCh.chapter.title}》输出过短（${draft.length} 字），已自动停机保护；之前章节已保存。',
-          );
-          break;
-        }
-
-        // 1.5) 可选 5 维事实审稿拦截门（遇阻断硬伤至多自动定点修复 1 次）
-        var fixedBlockingCount = 0;
-        if (_enableFactReviewGate) {
-          setState(() => _status = '5 维事实审稿《${freshCh.chapter.title}》…');
-          final reviewer = FactReviewService(
-            client: toolClient,
-            library: lib,
-            providerExtra: toolProvider.systemPromptExtra,
-          );
-          final truthArchive = FactReviewService.buildTruthArchive(
-            chapter: freshCh,
-            bundle: bundle,
-            draftContent: draft,
-            sourceWindow: sourceWindow,
-            maxChars: toolProvider.contextBudgetChars >= 80000 ? 48000 : 24000,
-          );
-          try {
-            _progress.begin();
-            final reviewRes = await reviewer.review(
-              truthArchive: truthArchive,
-              chapterTitle: freshCh.chapter.title,
-              draftContent: draft,
-              maxTokens: toolProvider.maxTokens,
-              onEvent: _progress.handle,
-              cancelToken: _cancel,
+            handle.update(
+              detail: '撰写《${freshCh.chapter.title}》（${doneCount + 1}/$totalCount）…',
+              progress: totalCount > 0 ? doneCount / totalCount : null,
             );
-            unawaited(
-              ref
-                  .read(tokenUsageLedgerProvider.notifier)
-                  .recordUsage(
-                    usage: _progress.lastCompletedUsage,
-                    category: UsageCategory.factReview,
-                    provider: toolProvider,
-                    novelId: widget.novelId,
-                    chapterId: freshCh.chapter.id,
-                    chapterTitle: freshCh.chapter.title,
-                    effort: _effort,
-                  ),
+            if (mounted) {
+              setState(() => _status = '撰写《${freshCh.chapter.title}》…');
+            }
+
+            // 1) 组装上下文（修复原版 B3：空章 R18 语言探测回退到细纲/梗概）
+            String? r18Text;
+            if (currentBundle.novel.r18Enabled) {
+              final sample = (freshCh.chapter.detailedOutline ?? '').isNotEmpty
+                  ? freshCh.chapter.detailedOutline!
+                  : currentBundle.novel.synopsis;
+              r18Text = await lib.r18Supplement(sample);
+            }
+            final styleCard = await resolveStyle?.call(currentBundle);
+            final sourceWindow = await resolveSource?.call(
+              currentBundle,
+              freshCh,
             );
-            if (_cancel?.isCancelled ?? false) break;
-            if (reviewRes.hasBlocking) {
-              fixedBlockingCount = reviewRes.blockingIssues.length;
-              setState(
-                () => _status =
-                    '发现 $fixedBlockingCount 处硬伤，自动定点勘误《${freshCh.chapter.title}》…',
-              );
-              _progress.begin();
-              final fixed = await reviewer.applyFixes(
-                truthArchive: truthArchive,
-                chapterTitle: freshCh.chapter.title,
-                draftContent: draft,
-                issues: reviewRes.blockingIssues,
-                priorReviewReply: reviewRes.rawJsonReply,
-                maxTokens: toolProvider.maxTokens,
-                onEvent: _progress.handle,
-                cancelToken: _cancel,
-              );
-              unawaited(
-                ref
-                    .read(tokenUsageLedgerProvider.notifier)
-                    .recordUsage(
-                      usage: _progress.lastCompletedUsage,
-                      category: UsageCategory.factReview,
-                      provider: toolProvider,
-                      novelId: widget.novelId,
-                      chapterId: freshCh.chapter.id,
-                      chapterTitle: freshCh.chapter.title,
-                      effort: _effort,
-                    ),
-              );
-              if (_cancel?.isCancelled ?? false) break;
-              if (fixed.length >= 200) {
-                // 把修复前初稿也记入快照，方便回溯
-                await repo.takeSnapshot(
-                  chapterId: freshCh.chapter.id,
-                  content: draft,
-                  triggerType: 'factReview',
-                );
-                draft = fixed;
+            final antiAiText = antiAiInline
+                ? lib.resolvedText(PromptID.antiAIInline)
+                : null;
+            final directorBlock = WritingDirectorComposer.composeStaticBlock(
+              directorCfg,
+              r18Enabled: currentBundle.novel.r18Enabled,
+              library: lib,
+            );
+            final budget = PromptTemplates.adjustedInputBudget(
+              provider.contextBudgetChars,
+              [
+                r18Text,
+                styleCard,
+                antiAiText,
+                directorBlock.isEmpty ? null : directorBlock,
+                provider.systemPromptExtra,
+              ],
+            );
+            final ctx = ContextBuilder.buildContinueContext(
+              chapter: freshCh,
+              bundle: currentBundle,
+              budgetChars: budget,
+              styleCard: styleCard,
+              sourceWindow: sourceWindow,
+              directorConfig: directorCfg,
+              promptLibrary: lib,
+            );
+            final writeMsgs = PromptTemplates.writing(
+              library: lib,
+              invariantExtras: [provider.systemPromptExtra, antiAiText, r18Text],
+              staticContext: ctx.staticPrefix,
+              renderedContext: ctx.dynamicSuffix.isNotEmpty
+                  ? ctx.dynamicSuffix
+                  : ctx.rendered,
+              wordTarget: wordTarget,
+            );
+
+            if (mounted) _progress.begin();
+            final draftBuf = StringBuffer();
+            UsageReport? draftUsage;
+            await for (final ev in client.streamChat(
+              writeMsgs,
+              config: config,
+              cancelToken: handle.cancelToken,
+            )) {
+              if (mounted) _progress.handle(ev);
+              if (ev is StreamRetryReset) {
+                draftBuf.clear();
+                draftUsage = null;
+              } else if (ev is ContentDelta) {
+                draftBuf.write(ev.text);
+              } else if (ev is UsageReport) {
+                draftUsage = ev;
               }
             }
-          } on FormatException {
-            // 审稿偶发 JSON 失真时不阻断整批流水线，继续落盘原草稿
-          }
-        }
+            if (draftUsage != null) {
+              unawaited(
+                ledger.recordUsage(
+                  usage: draftUsage,
+                  category: UsageCategory.writing,
+                  provider: provider,
+                  novelId: novelId,
+                  chapterId: freshCh.chapter.id,
+                  chapterTitle: freshCh.chapter.title,
+                  effort: effort,
+                ),
+              );
+            }
+            if (handle.isCancelled) break;
 
-        await repo.takeSnapshot(
-          chapterId: freshCh.chapter.id,
-          content: freshCh.chapter.content,
-          triggerType: 'ai_insert',
-        );
-        await repo.saveChapterContent(
-          novelId: widget.novelId,
-          chapterId: freshCh.chapter.id,
-          content: draft,
-        );
+            var draft = draftBuf.toString().trim();
+            if (draft.length < 200) {
+              if (mounted) {
+                setState(
+                  () => _error =
+                      '《${freshCh.chapter.title}》输出过短（${draft.length} 字），已自动停机保护；之前章节已保存。',
+                );
+              }
+              break;
+            }
 
-        // 2) 活体账本建档摘要（单次提取摘要 + 角色状态变动 + 关系/时间线并自动写回 DB）
-        setState(() => _status = '活体建档《${freshCh.chapter.title}》…');
-        final charNameById = {for (final c in bundle.characters) c.id: c.name};
-        final relHints = [
-          for (final r in bundle.relations.take(20))
-            if (charNameById[r.sourceCharacterId] != null &&
-                charNameById[r.targetCharacterId] != null)
-              '${charNameById[r.sourceCharacterId]} ↔ ${charNameById[r.targetCharacterId]}［${r.relationType}·${r.line}］：${r.label}',
-        ];
-        final chapterOrder =
-            bundle.globalIndexMap()[freshCh.chapter.id] ??
-            freshCh.chapter.sortOrder;
-        final sumMsgs = PromptTemplates.applyingExtra(
-          toolProvider.systemPromptExtra,
-          PromptTemplates.summarize(
-            library: lib,
-            content: draft,
-            title: freshCh.chapter.title,
-            existingCharacters: bundle.characters.map((c) => c.name).toList(),
-            openForeshadowings: bundle.foreshadowings
-                .where((f) => f.status != 'resolved')
-                .map((f) => f.title)
-                .toList(),
-            existingRelations: relHints,
-          ),
-        );
-        _progress.begin();
-        final rawSum = StringBuffer();
-        await for (final ev in toolClient.streamChat(
-          sumMsgs,
-          config: GenerationConfig(
-            temperature: 0.2,
-            maxTokens: math.max(toolProvider.maxTokens, 12288),
-            jsonMode: true,
-            reasoningEffort: ReasoningEffort.none,
-            enablePromptCacheControl: true,
-          ),
-          cancelToken: _cancel,
-        )) {
-          _progress.handle(ev);
-          if (ev is ContentDelta) rawSum.write(ev.text);
-        }
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
-                usage: _progress.lastCompletedUsage,
-                category: UsageCategory.summary,
-                provider: toolProvider,
-                novelId: widget.novelId,
-                chapterId: freshCh.chapter.id,
-                chapterTitle: freshCh.chapter.title,
-                effort: ReasoningEffort.none,
+            // 1.5) 可选 5 维事实审稿拦截门（遇阻断硬伤至多自动定点修复 1 次）
+            var fixedBlockingCount = 0;
+            if (enableFactGate) {
+              handle.update(
+                detail: '5 维事实审稿《${freshCh.chapter.title}》…',
+              );
+              if (mounted) {
+                setState(() => _status = '5 维事实审稿《${freshCh.chapter.title}》…');
+              }
+              final reviewer = FactReviewService(
+                client: toolClient,
+                library: lib,
+                providerExtra: toolProvider.systemPromptExtra,
+              );
+              final truthArchive = FactReviewService.buildTruthArchive(
+                chapter: freshCh,
+                bundle: currentBundle,
+                draftContent: draft,
+                sourceWindow: sourceWindow,
+                maxChars: toolProvider.contextBudgetChars >= 80000 ? 48000 : 24000,
+              );
+              try {
+                if (mounted) _progress.begin();
+                UsageReport? revUsage;
+                final reviewRes = await reviewer.review(
+                  truthArchive: truthArchive,
+                  chapterTitle: freshCh.chapter.title,
+                  draftContent: draft,
+                  maxTokens: toolProvider.maxTokens,
+                  onEvent: (ev) {
+                    if (mounted) _progress.handle(ev);
+                    if (ev is StreamRetryReset) revUsage = null;
+                    if (ev is UsageReport) revUsage = ev;
+                  },
+                  cancelToken: handle.cancelToken,
+                );
+                if (revUsage != null) {
+                  unawaited(
+                    ledger.recordUsage(
+                      usage: revUsage,
+                      category: UsageCategory.factReview,
+                      provider: toolProvider,
+                      novelId: novelId,
+                      chapterId: freshCh.chapter.id,
+                      chapterTitle: freshCh.chapter.title,
+                      effort: effort,
+                    ),
+                  );
+                }
+                if (handle.isCancelled) break;
+                if (reviewRes.hasBlocking) {
+                  fixedBlockingCount = reviewRes.blockingIssues.length;
+                  if (mounted) {
+                    setState(
+                      () => _status =
+                          '发现 $fixedBlockingCount 处硬伤，自动定点勘误《${freshCh.chapter.title}》…',
+                    );
+                  }
+                  if (mounted) _progress.begin();
+                  UsageReport? fixUsage;
+                  final fixed = await reviewer.applyFixes(
+                    truthArchive: truthArchive,
+                    chapterTitle: freshCh.chapter.title,
+                    draftContent: draft,
+                    issues: reviewRes.blockingIssues,
+                    priorReviewReply: reviewRes.rawJsonReply,
+                    maxTokens: toolProvider.maxTokens,
+                    onEvent: (ev) {
+                      if (mounted) _progress.handle(ev);
+                      if (ev is StreamRetryReset) fixUsage = null;
+                      if (ev is UsageReport) fixUsage = ev;
+                    },
+                    cancelToken: handle.cancelToken,
+                  );
+                  if (fixUsage != null) {
+                    unawaited(
+                      ledger.recordUsage(
+                        usage: fixUsage,
+                        category: UsageCategory.factReview,
+                        provider: toolProvider,
+                        novelId: novelId,
+                        chapterId: freshCh.chapter.id,
+                        chapterTitle: freshCh.chapter.title,
+                        effort: effort,
+                      ),
+                    );
+                  }
+                  if (handle.isCancelled) break;
+                  if (fixed.length >= 200) {
+                    await repo.takeSnapshot(
+                      chapterId: freshCh.chapter.id,
+                      content: draft,
+                      triggerType: 'factReview',
+                    );
+                    draft = fixed;
+                  }
+                }
+              } on FormatException {
+                // 审稿偶发 JSON 失真时不阻断整批流水线，继续落盘原草稿
+              }
+            }
+
+            await repo.takeSnapshot(
+              chapterId: freshCh.chapter.id,
+              content: freshCh.chapter.content,
+              triggerType: 'ai_insert',
+            );
+            await repo.saveChapterContent(
+              novelId: novelId,
+              chapterId: freshCh.chapter.id,
+              content: draft,
+            );
+
+            // 2) 活体账本建档摘要（单次提取摘要 + 角色状态变动 + 关系/时间线并自动写回 DB）
+            handle.update(detail: '活体建档《${freshCh.chapter.title}》…');
+            if (mounted) {
+              setState(() => _status = '活体建档《${freshCh.chapter.title}》…');
+            }
+            final charNameById = {
+              for (final c in currentBundle.characters) c.id: c.name,
+            };
+            final relHints = [
+              for (final r in currentBundle.relations.take(20))
+                if (charNameById[r.sourceCharacterId] != null &&
+                    charNameById[r.targetCharacterId] != null)
+                  '${charNameById[r.sourceCharacterId]} ↔ ${charNameById[r.targetCharacterId]}［${r.relationType}·${r.line}］：${r.label}',
+            ];
+            final chapterOrder =
+                currentBundle.globalIndexMap()[freshCh.chapter.id] ??
+                freshCh.chapter.sortOrder;
+            final sumMsgs = PromptTemplates.applyingExtra(
+              toolProvider.systemPromptExtra,
+              PromptTemplates.summarize(
+                library: lib,
+                content: draft,
+                title: freshCh.chapter.title,
+                existingCharacters: currentBundle.characters
+                    .map((c) => c.name)
+                    .toList(),
+                openForeshadowings: currentBundle.foreshadowings
+                    .where((f) => f.status != 'resolved')
+                    .map((f) => f.title)
+                    .toList(),
+                existingRelations: relHints,
               ),
-        );
-        if (_cancel?.isCancelled ?? false) break;
+            );
+            if (mounted) _progress.begin();
+            final rawSum = StringBuffer();
+            UsageReport? sumUsage;
+            await for (final ev in toolClient.streamChat(
+              sumMsgs,
+              config: GenerationConfig(
+                temperature: 0.2,
+                maxTokens: math.max(toolProvider.maxTokens, 12288),
+                jsonMode: true,
+                reasoningEffort: ReasoningEffort.none,
+                enablePromptCacheControl: true,
+              ),
+              cancelToken: handle.cancelToken,
+            )) {
+              if (mounted) _progress.handle(ev);
+              if (ev is StreamRetryReset) {
+                rawSum.clear();
+                sumUsage = null;
+              } else if (ev is ContentDelta) {
+                rawSum.write(ev.text);
+              } else if (ev is UsageReport) {
+                sumUsage = ev;
+              }
+            }
+            if (sumUsage != null) {
+              unawaited(
+                ledger.recordUsage(
+                  usage: sumUsage,
+                  category: UsageCategory.summary,
+                  provider: toolProvider,
+                  novelId: novelId,
+                  chapterId: freshCh.chapter.id,
+                  chapterTitle: freshCh.chapter.title,
+                  effort: ReasoningEffort.none,
+                ),
+              );
+            }
+            if (handle.isCancelled) break;
 
-        final extraction = ChapterLedgerExtraction.tryParse(rawSum.toString());
-        if (extraction == null) {
-          setState(
-            () => _error =
-                '《${freshCh.chapter.title}》正文已保存，但摘要 JSON 解析失败，已暂停；手动建档后可继续。',
-          );
-          break;
+            final extraction = ChapterLedgerExtraction.tryParse(rawSum.toString());
+            if (extraction == null) {
+              if (mounted) {
+                setState(
+                  () => _error =
+                      '《${freshCh.chapter.title}》正文已保存，但摘要 JSON 解析失败，已暂停；手动建档后可继续。',
+                );
+              }
+              break;
+            }
+            final ledgerReport = await ChapterLedgerApplier.applyToDb(
+              db: db,
+              repo: repo,
+              novelId: novelId,
+              chapter: freshCh.chapter,
+              chapterOrder: chapterOrder,
+              extraction: extraction,
+            );
+            final tags = <String>[
+              if (fixedBlockingCount > 0) '修复$fixedBlockingCount处矛盾',
+              if (ledgerReport.updatedCharacters > 0)
+                '状态+${ledgerReport.updatedCharacters}',
+              if (ledgerReport.createdCharacters > 0)
+                '新角色+${ledgerReport.createdCharacters}',
+              if (ledgerReport.updatedRelations > 0)
+                '关系+${ledgerReport.updatedRelations}',
+              if (ledgerReport.addedTimelineEvents > 0)
+                '时间线+${ledgerReport.addedTimelineEvents}',
+              if (ledgerReport.createdWorldEntries > 0)
+                '新设定+${ledgerReport.createdWorldEntries}',
+            ];
+            doneCount++;
+            handle.update(
+              detail: '已完成 $doneCount/$totalCount 章',
+              progress: totalCount > 0 ? doneCount / totalCount : 1.0,
+            );
+            if (mounted) {
+              setState(() {
+                _done = doneCount;
+                _completed.add(
+                  tags.isEmpty
+                      ? freshCh.chapter.title
+                      : '${freshCh.chapter.title}（${tags.join('，')}）',
+                );
+              });
+            }
+          }
+
+          if (mounted && _error == null) {
+            setState(
+              () => _status = handle.isCancelled
+                  ? '已手动停止（完成 $doneCount / $totalCount 章，均已保存）'
+                  : '自动撰写全部完成（$doneCount / $totalCount 章）',
+            );
+          }
+        } catch (e) {
+          if (mounted) setState(() => _error = '执行出错：$e（已完成章节均已保存）');
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _running = false);
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
         }
-        final db = ref.read(appDatabaseProvider);
-        final ledgerReport = await ChapterLedgerApplier.applyToDb(
-          db: db,
-          repo: repo,
-          novelId: widget.novelId,
-          chapter: freshCh.chapter,
-          chapterOrder: chapterOrder,
-          extraction: extraction,
-        );
-        final tags = <String>[
-          if (fixedBlockingCount > 0) '修复$fixedBlockingCount处矛盾',
-          if (ledgerReport.updatedCharacters > 0)
-            '状态+${ledgerReport.updatedCharacters}',
-          if (ledgerReport.createdCharacters > 0)
-            '新角色+${ledgerReport.createdCharacters}',
-          if (ledgerReport.updatedRelations > 0)
-            '关系+${ledgerReport.updatedRelations}',
-          if (ledgerReport.addedTimelineEvents > 0)
-            '时间线+${ledgerReport.addedTimelineEvents}',
-          if (ledgerReport.createdWorldEntries > 0)
-            '新设定+${ledgerReport.createdWorldEntries}',
-        ];
-        setState(() {
-          _done++;
-          _completed.add(
-            tags.isEmpty
-                ? freshCh.chapter.title
-                : '${freshCh.chapter.title}（${tags.join('，')}）',
-          );
-        });
-      }
-
-      if (mounted && _error == null) {
-        setState(
-          () => _status = (_cancel?.isCancelled ?? false)
-              ? '已手动停止（完成 $_done / $_total 章，均已保存）'
-              : '自动撰写全部完成（$_done / $_total 章）',
-        );
-      }
-    } catch (e) {
-      if (mounted) setState(() => _error = '执行出错：$e（已完成章节均已保存）');
-    } finally {
-      _progress.finish();
-      await _disableWakelockSafely();
-      await BackgroundKeepAliveService.instance.release();
-      if (mounted) setState(() => _running = false);
-    }
+      },
+    );
+    await doneCompleter.future;
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final tasks = ref.watch(aiTaskCenterProvider);
+    final bgTask = tasks
+        .where((t) => t.key == 'autowrite:${widget.novelId}')
+        .firstOrNull;
+    final bgRunning = bgTask != null && bgTask.isRunning;
+    final anyRunning = _running || bgRunning;
     return Padding(
       padding: const EdgeInsets.all(AppTokens.s4),
       child: Column(
@@ -508,7 +580,7 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
                   ButtonSegment(value: 3000, label: Text('3000')),
                 ],
                 selected: {_wordTarget},
-                onSelectionChanged: _running
+                onSelectionChanged: anyRunning
                     ? null
                     : (s) => setState(() => _wordTarget = s.first),
               ),
@@ -518,7 +590,7 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
           EffortSelectorBar(
             value: _effort,
             provider: ref.watch(defaultProviderProvider),
-            enabled: !_running,
+            enabled: !anyRunning,
             compact: true,
             onChanged: (v) => setState(() => _effort = v),
           ),
@@ -527,7 +599,7 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
             contentPadding: EdgeInsets.zero,
             title: const Text('去AI味 · 写作时自动约束'),
             value: _antiAIInline,
-            onChanged: _running
+            onChanged: anyRunning
                 ? null
                 : (v) => setState(() => _antiAIInline = v),
           ),
@@ -539,7 +611,7 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
               style: TextStyle(fontSize: 12),
             ),
             value: _enableFactReviewGate,
-            onChanged: _running
+            onChanged: anyRunning
                 ? null
                 : (v) => setState(() => _enableFactReviewGate = v),
           ),
@@ -596,6 +668,44 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
               const SizedBox(height: 6),
               ThinkingProcessCard(tracker: _progress, maxExpandedHeight: 130),
             ],
+          ] else if (bgRunning) ...[
+            const Divider(),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: cs.primaryContainer.withValues(alpha: 0.45),
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: cs.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          bgTask.detail.isEmpty ? '后台自动撰写运行中…' : bgTask.detail,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  LinearProgressIndicator(
+                    value: bgTask.progress,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ],
+              ),
+            ),
           ],
           if (_error != null) ...[
             const SizedBox(height: 10),
@@ -614,12 +724,25 @@ class _AutoWriteSheetState extends ConsumerState<AutoWriteSheet> {
           Row(
             mainAxisAlignment: MainAxisAlignment.end,
             children: [
-              if (_running)
+              if (anyRunning) ...[
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: Text(_running ? '转入后台' : '后台继续'),
+                ),
+                const SizedBox(width: 8),
                 FilledButton.tonal(
-                  onPressed: () => _cancel?.cancel(),
+                  onPressed: () {
+                    if (_running) {
+                      _cancel?.cancel();
+                    } else {
+                      ref
+                          .read(aiTaskCenterProvider.notifier)
+                          .cancelByKey('autowrite:${widget.novelId}');
+                    }
+                  },
                   child: const Text('停止流水线'),
-                )
-              else ...[
+                ),
+              ] else ...[
                 TextButton(
                   onPressed: () => Navigator.of(context).pop(),
                   child: const Text('关闭'),

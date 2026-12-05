@@ -238,5 +238,38 @@ void main() {
       final pos = CharacterGraphLayout.compute(nodes, edges);
       expect(pos.keys, containsAll(['c1', 'c2', 'c3']));
     });
+
+    test('supports groundedRealism, webNovelNatural, and deepseekAntiAiCraft with 0-token default', () {
+      const defaults = WritingDirectorConfig();
+      expect(defaults.deepseekAntiAiCraft, isFalse);
+      expect(defaults.hasActiveRules(r18Enabled: false), isFalse);
+
+      const realismCfg = WritingDirectorConfig(
+        cameraMode: ProseCameraMode.groundedRealism,
+        deepseekAntiAiCraft: true,
+      );
+      final roundTrip = WritingDirectorConfig.fromJson(realismCfg.toJson());
+      expect(roundTrip, realismCfg);
+      expect(
+        roundTrip.activeLabels(r18Enabled: false),
+        containsAll(['真实感', 'DeepSeek去味']),
+      );
+      final blockRealism = WritingDirectorComposer.composeStaticBlock(
+        roundTrip,
+        r18Enabled: false,
+      );
+      expect(blockRealism, contains('真实感白描'));
+      expect(blockRealism, contains('DeepSeek 深度去味'));
+
+      const webCfg = WritingDirectorConfig(
+        cameraMode: ProseCameraMode.webNovelNatural,
+      );
+      final blockWeb = WritingDirectorComposer.composeStaticBlock(
+        webCfg,
+        r18Enabled: false,
+      );
+      expect(blockWeb, contains('网文自然流'));
+      expect(blockWeb, isNot(contains('DeepSeek 深度去味')));
+    });
   });
 }

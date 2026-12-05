@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 /// iOS 后台保活方案（用于长篇原作扫描 / 自动撰写 / 文风蒸馏等耗时任务）。
 enum BackgroundKeepAliveMode {
@@ -145,6 +146,7 @@ class BackgroundKeepAliveService {
   BackgroundKeepAliveService._({
     KeepAlivePlatformInvoke? invoker,
     bool Function()? isIosOverride,
+    this._enableWakelock = true,
   }) : _invoker = invoker ?? _defaultInvoke,
        _isIos = isIosOverride;
 
@@ -152,9 +154,11 @@ class BackgroundKeepAliveService {
   factory BackgroundKeepAliveService.forTesting({
     KeepAlivePlatformInvoke? invoker,
     bool isIos = true,
+    bool enableWakelock = false,
   }) => BackgroundKeepAliveService._(
     invoker: invoker,
     isIosOverride: () => isIos,
+    enableWakelock: enableWakelock,
   );
 
   static final BackgroundKeepAliveService instance =
@@ -172,16 +176,19 @@ class BackgroundKeepAliveService {
 
   final KeepAlivePlatformInvoke _invoker;
   final bool Function()? _isIos;
+  final bool _enableWakelock;
 
   BackgroundKeepAliveMode _mode = BackgroundKeepAliveMode.none;
   bool _prefsLoaded = false;
   bool _nativeRunning = false;
+  bool _wakelockActive = false;
   int _activeCount = 0;
   KeepAliveNativeStatus _lastStatus = KeepAliveNativeStatus.empty;
 
   BackgroundKeepAliveMode get mode => _mode;
   int get activeCount => _activeCount;
   KeepAliveNativeStatus get lastStatus => _lastStatus;
+  bool get isWakelockActive => _wakelockActive;
 
   bool get _runsOnIos =>
       _isIos?.call() ??
@@ -192,6 +199,7 @@ class BackgroundKeepAliveService {
     _mode = BackgroundKeepAliveMode.none;
     _prefsLoaded = false;
     _nativeRunning = false;
+    _wakelockActive = false;
     _activeCount = 0;
     _lastStatus = KeepAliveNativeStatus.empty;
   }
@@ -227,16 +235,17 @@ class BackgroundKeepAliveService {
     }
   }
 
-  /// 为当前长任务获取保活会话；需与 [release] 成对在 try/finally 中调用。
+  /// 为当前 API/长任务获取全局保活会话（全平台屏幕常亮 + iOS 原生后台保活）；需与 [release] 成对在 try/finally 中调用。
   Future<void> acquire() async {
     await loadFromPrefs();
     _activeCount += 1;
     if (_activeCount == 1) {
+      await _setWakelock(true);
       await _syncNative();
     }
   }
 
-  /// 释放保活会话；计数归零时停止原生音频播放或定位监听。
+  /// 释放保活会话；计数归零时自动停止屏幕常亮与原生音频播放/定位监听。
   Future<void> release() async {
     if (_activeCount <= 0) {
       _activeCount = 0;
@@ -245,7 +254,22 @@ class BackgroundKeepAliveService {
     _activeCount -= 1;
     if (_activeCount == 0) {
       await _stopNative();
+      await _setWakelock(false);
     }
+  }
+
+  Future<void> _setWakelock(bool enable) async {
+    if (!_enableWakelock || kIsWeb) return;
+    try {
+      if (enable) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+      _wakelockActive = enable;
+    } on MissingPluginException {
+      // ignore in headless / unit test environments
+    } catch (_) {}
   }
 
   Future<void> _syncNative() async {

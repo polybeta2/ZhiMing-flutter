@@ -428,7 +428,11 @@ class FactReviewService {
       cancelToken: cancelToken,
     )) {
       onEvent?.call(ev);
-      if (ev is ContentDelta) raw.write(ev.text);
+      if (ev is StreamRetryReset) {
+        raw.clear();
+      } else if (ev is ContentDelta) {
+        raw.write(ev.text);
+      }
     }
     final rawText = raw.toString();
     final parsed = FactReviewResult.tryParse(rawText);
@@ -499,7 +503,11 @@ class FactReviewService {
       cancelToken: cancelToken,
     )) {
       onEvent?.call(ev);
-      if (ev is ContentDelta) out.write(ev.text);
+      if (ev is StreamRetryReset) {
+        out.clear();
+      } else if (ev is ContentDelta) {
+        out.write(ev.text);
+      }
     }
     return out.toString().trim();
   }

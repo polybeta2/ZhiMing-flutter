@@ -8,6 +8,7 @@ import '../../core/llm/llm_json_parser.dart';
 import '../../core/prompts/prompt_limits.dart';
 import '../models/blueprint_models.dart';
 import '../models/novel_domain.dart';
+import '../models/source_profile_models.dart' show normalizeRelationType;
 
 class ExpansionPersistSummary {
   const ExpansionPersistSummary({
@@ -334,6 +335,63 @@ class CreationSessionEngine {
     );
   }
 
+  int _mergeNewRelations(List<BlueprintRelation>? incoming) {
+    final bp = state.blueprint;
+    if (bp == null || incoming == null || incoming.isEmpty) return 0;
+    final byKey = <String, BlueprintRelation>{};
+    String relKey(String a, String b, String line) {
+      final na = stripNameDecoration(a);
+      final nb = stripNameDecoration(b);
+      final pair = na.compareTo(nb) <= 0 ? '$na::$nb' : '$nb::$na';
+      return '$pair::${line == '暗线' ? '暗线' : '明线'}';
+    }
+
+    for (final r in bp.relations) {
+      final s = r.source?.trim() ?? '';
+      final t = r.target?.trim() ?? '';
+      if (s.isEmpty || t.isEmpty) continue;
+      byKey[relKey(s, t, r.line)] = r;
+    }
+
+    var added = 0;
+    for (final raw in incoming) {
+      final src = raw.source?.trim() ?? '';
+      final tgt = raw.target?.trim() ?? '';
+      if (src.isEmpty || tgt.isEmpty) continue;
+      final srcNorm = stripNameDecoration(src);
+      final tgtNorm = stripNameDecoration(tgt);
+      if (srcNorm.isEmpty || tgtNorm.isEmpty || srcNorm == tgtNorm) continue;
+
+      final key = relKey(src, tgt, raw.line);
+      final existing = byKey[key];
+      final normType = normalizeRelationType(raw.relationType);
+      if (existing != null) {
+        if ((existing.label ?? '').trim().isEmpty &&
+            (raw.label ?? '').trim().isNotEmpty) {
+          existing.label = raw.label!.trim();
+        }
+        if ((existing.description ?? '').trim().isEmpty &&
+            (raw.description ?? '').trim().isNotEmpty) {
+          existing.description = raw.description!.trim();
+        }
+      } else {
+        final created = BlueprintRelation(
+          source: src,
+          target: tgt,
+          relationType: normType,
+          label: (raw.label ?? '').trim().isNotEmpty ? raw.label!.trim() : normType,
+          description: raw.description?.trim(),
+          strength: raw.strength.clamp(1, 5),
+          line: raw.line == '暗线' ? '暗线' : '明线',
+        );
+        bp.relations.add(created);
+        byKey[key] = created;
+        added++;
+      }
+    }
+    return added;
+  }
+
   int _mergeNewCharacters(
     List<BlueprintCharacter>? incoming, {
     required String addedInPhase,
@@ -442,6 +500,10 @@ class CreationSessionEngine {
           addedInPhase: 'volumeBatch',
         );
       }
+      if (item.newRelations != null && item.newRelations!.isNotEmpty) {
+        target.newRelations = item.newRelations;
+        _mergeNewRelations(item.newRelations);
+      }
       applied++;
     }
 
@@ -538,6 +600,10 @@ class CreationSessionEngine {
           item.newCharacters,
           addedInPhase: 'chapterBatch',
         );
+      }
+      if (item.newRelations != null && item.newRelations!.isNotEmpty) {
+        ch.newRelations = item.newRelations;
+        _mergeNewRelations(item.newRelations);
       }
       applied++;
     }
@@ -750,6 +816,24 @@ class CreationSessionEngine {
     }
     if (charLines.isNotEmpty) {
       lines.add('【角色】\n${charLines.join('\n')}');
+    }
+    if (bp.relations.isNotEmpty) {
+      final relLines = <String>[];
+      for (final r in bp.relations) {
+        final s = r.source?.trim() ?? '';
+        final t = r.target?.trim() ?? '';
+        if (s.isEmpty || t.isEmpty) continue;
+        final label = (r.label ?? '').trim().isNotEmpty
+            ? r.label!.trim()
+            : (r.relationType ?? '关联');
+        final desc = (r.description ?? '').trim();
+        relLines.add(
+          '- $s ↔ $t［${r.relationType ?? '未知'}·${r.line}］：$label${desc.isEmpty ? '' : '（$desc）'}',
+        );
+      }
+      if (relLines.isNotEmpty) {
+        lines.add('【已建立的人物关系】\n${relLines.join('\n')}');
+      }
     }
     final worldLines = <String>[];
     for (final w in bp.worldbuilding) {
@@ -1189,6 +1273,27 @@ class CreationSessionEngine {
         );
       }
 
+      final charIdByNorm = <String, String>{};
+      for (final c in await db.getCharacters(novelId)) {
+        final norm = stripNameDecoration(c.name);
+        if (norm.isNotEmpty) charIdByNorm[norm] = c.id;
+      }
+      final collectedRelations = <BlueprintRelation>[
+        ...blueprint.relations,
+        for (final v in blueprint.volumes) ...[
+          ...?v.newRelations,
+          for (final ch in v.chapters) ...?ch.newRelations,
+        ],
+      ];
+      await _persistBlueprintRelations(
+        db: db,
+        novelId: novelId,
+        relations: collectedRelations,
+        charIdByNorm: charIdByNorm,
+        now: now,
+        replaceAll: true,
+      );
+
       // 世界观：合并而非清空（同名保留用户手输版本）
       final existingWorlds = await db.getWorldEntries(novelId);
       final existingNames = existingWorlds.map((w) => w.name).toSet();
@@ -1421,6 +1526,27 @@ class CreationSessionEngine {
         }
       }
 
+      final updatedCharIdByNorm = <String, String>{};
+      for (final c in await db.getCharacters(novelId)) {
+        final norm = stripNameDecoration(c.name);
+        if (norm.isNotEmpty) updatedCharIdByNorm[norm] = c.id;
+      }
+      final expansionRelations = <BlueprintRelation>[
+        ...blueprint.relations,
+        for (final v in blueprint.volumes) ...[
+          ...?v.newRelations,
+          for (final ch in v.chapters) ...?ch.newRelations,
+        ],
+      ];
+      await _persistBlueprintRelations(
+        db: db,
+        novelId: novelId,
+        relations: expansionRelations,
+        charIdByNorm: updatedCharIdByNorm,
+        now: now,
+        replaceAll: false,
+      );
+
       // 世界观：按名合并追加
       final existingWorlds = await db.getWorldEntries(novelId);
       final worldNames = existingWorlds
@@ -1533,5 +1659,69 @@ class CreationSessionEngine {
       worldEntries: addedWorlds,
       foreshadowings: addedFs,
     );
+  }
+
+  static Future<int> _persistBlueprintRelations({
+    required AppDatabase db,
+    required String novelId,
+    required List<BlueprintRelation> relations,
+    required Map<String, String> charIdByNorm,
+    required DateTime now,
+    required bool replaceAll,
+  }) async {
+    const uuid = Uuid();
+    if (replaceAll) {
+      await (db.delete(
+        db.characterRelations,
+      )..where((t) => t.novelId.equals(novelId))).go();
+    }
+    if (relations.isEmpty || charIdByNorm.length < 2) return 0;
+
+    final seenPairs = <String>{};
+    if (!replaceAll) {
+      final existingRels = await db.getCharacterRelations(novelId);
+      for (final r in existingRels) {
+        seenPairs.add('${r.sourceCharacterId}::${r.targetCharacterId}::${r.line}');
+      }
+    }
+
+    var inserted = 0;
+    for (final rel in relations) {
+      final srcNorm = stripNameDecoration(rel.source ?? '');
+      final tgtNorm = stripNameDecoration(rel.target ?? '');
+      final srcId = charIdByNorm[srcNorm];
+      final tgtId = charIdByNorm[tgtNorm];
+      if (srcId == null || tgtId == null || srcId == tgtId) continue;
+
+      final line = rel.line == '暗线' ? '暗线' : '明线';
+      final forwardKey = '$srcId::$tgtId::$line';
+      final reverseKey = '$tgtId::$srcId::$line';
+      if (seenPairs.contains(forwardKey) || seenPairs.contains(reverseKey)) {
+        continue;
+      }
+      seenPairs.add(forwardKey);
+
+      final type = normalizeRelationType(rel.relationType);
+      final label = (rel.label ?? '').trim().isNotEmpty
+          ? rel.label!.trim()
+          : type;
+      await db.upsertCharacterRelation(
+        CharacterRelationsCompanion.insert(
+          id: uuid.v4(),
+          novelId: novelId,
+          sourceCharacterId: srcId,
+          targetCharacterId: tgtId,
+          relationType: Value(type),
+          label: label,
+          description: Value((rel.description ?? '').trim()),
+          strength: Value(rel.strength.clamp(1, 5)),
+          line: Value(line),
+          evolutionJson: const Value('[]'),
+          updatedAt: now,
+        ),
+      );
+      inserted++;
+    }
+    return inserted;
   }
 }

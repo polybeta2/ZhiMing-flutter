@@ -15,6 +15,7 @@ import '../../core/llm/token_usage_ledger.dart';
 import '../../core/platform/background_keep_alive.dart';
 import '../../core/security/api_key_vault.dart';
 import '../../core/storage/blob_store.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/utils/text_encoding.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -161,16 +162,71 @@ class _SourceScanProgressDialogState
         );
       }
       setState(() {});
-      await _ctrl!.start(
-        sourceText: widget.sourceText,
-        title: widget.title,
-        mode: widget.mode,
-        batchSize: widget.batchSize,
-        concurrency: widget.concurrency,
-        isContinuation: widget.isContinuation,
-        presetProfileId: _activeProfileId,
+      final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+      final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+      final providerSnapshot = _provider;
+      final effortSnapshot = _effortOverride;
+      final titleSnapshot = widget.title;
+      final ctrl = _ctrl!;
+      final completer = Completer<void>();
+
+      taskCenter.startTask(
+        key: 'source_scan:$_activeProfileId',
+        title: '精扫建档《$titleSnapshot》',
+        detail: '${widget.mode.label} · 正在初始化…',
+        runner: (handle) async {
+          void syncProgress() {
+            final total = ctrl.totalChunks;
+            final done = ctrl.doneChunks;
+            final ratio = total > 0 ? (done / total).clamp(0.0, 1.0) : null;
+            handle.update(
+              detail: ctrl.statusDetail ?? '进度 $done/$total',
+              progress: ratio,
+            );
+            if (handle.isCancelled) {
+              ctrl.pause();
+            }
+          }
+
+          ctrl.addListener(syncProgress);
+          try {
+            await ctrl.start(
+              sourceText: widget.sourceText,
+              title: widget.title,
+              mode: widget.mode,
+              batchSize: widget.batchSize,
+              concurrency: widget.concurrency,
+              isContinuation: widget.isContinuation,
+              presetProfileId: _activeProfileId,
+            );
+            if (mounted) {
+              _flushScanUsageDelta();
+            } else {
+              final deltaIn = (ctrl.tokensIn - _loggedScanIn).clamp(0, 1 << 30);
+              final deltaCached = (ctrl.cachedTokens - _loggedScanCached).clamp(0, 1 << 30);
+              final deltaOut = (ctrl.tokensOut - _loggedScanOut).clamp(0, 1 << 30);
+              if (deltaIn > 0 || deltaOut > 0 || deltaCached > 0) {
+                unawaited(
+                  ledger.recordRaw(
+                    category: UsageCategory.sourceScan,
+                    providerName: providerSnapshot.name,
+                    modelName: providerSnapshot.modelName,
+                    promptTokens: deltaIn,
+                    cachedTokens: deltaCached,
+                    completionTokens: deltaOut,
+                    chapterTitle: titleSnapshot,
+                    effort: effortSnapshot?.label,
+                  ),
+                );
+              }
+            }
+          } finally {
+            ctrl.removeListener(syncProgress);
+            if (!completer.isCompleted) completer.complete();
+          }
+        },
       );
-      _flushScanUsageDelta();
+      await completer.future;
     } catch (e) {
       if (mounted) {
         showZmSnackBar(context, '初始化模型失败：$e', isError: true);

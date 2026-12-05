@@ -33,6 +33,14 @@ abstract final class WritingDirectorComposer {
         craftRules.add(library.resolvedText(PromptID.directorCinematic));
       case ProseCameraMode.pureSensory:
         craftRules.add(library.resolvedText(PromptID.directorPureSensory));
+      case ProseCameraMode.groundedRealism:
+        craftRules.add(library.resolvedText(PromptID.directorGroundedRealism));
+      case ProseCameraMode.webNovelNatural:
+        craftRules.add(library.resolvedText(PromptID.directorWebNovel));
+    }
+
+    if (cfg.deepseekAntiAiCraft) {
+      craftRules.add(library.resolvedText(PromptID.directorDeepSeekAntiAi));
     }
 
     if (cfg.livingHumanFeel) {

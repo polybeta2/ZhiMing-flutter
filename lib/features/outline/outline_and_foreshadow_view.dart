@@ -18,6 +18,7 @@ import '../../core/prompts/prompt_library.dart';
 import '../../core/prompts/prompt_limits.dart';
 import '../../core/prompts/prompt_templates.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/utils/prompt_guard.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -28,6 +29,8 @@ import '../../core/widgets/zm_widgets.dart';
 import '../../domain/creation/creation_session_engine.dart';
 import '../../domain/models/blueprint_models.dart';
 import '../../domain/models/novel_domain.dart';
+import '../../domain/models/source_profile_models.dart'
+    show normalizeRelationType;
 import '../../domain/writing/context_builder.dart';
 
 /// 构造大纲页「批量生成细纲」的 KV-Cache 友好双层上下文：
@@ -237,7 +240,7 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 不取消后台进行中的细纲生成：切页或返回书架后继续执行并自动落库。
     _progress.dispose();
     super.dispose();
   }
@@ -376,143 +379,255 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
     );
     if (!ok) return;
 
+    final db = ref.read(appDatabaseProvider);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final novelId = widget.novelId;
+    final volumeId = volume.id;
+    final volumeName = volume.name;
+    final effort = _batchEffort;
+    final taskKey = 'outline_batch:$novelId:$volumeId';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
+      return;
+    }
+
+    final cancel = CancelToken();
+    _cancel = cancel;
     setState(() {
       _batchRunning = true;
       _batchLabel = '批量生成细纲（${batch.length} 章）…';
     });
-    _cancel = CancelToken();
     _progress.begin();
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _batchEffort,
-      );
-      final buf = StringBuffer();
-      await for (final ev in client.streamChat(
-        messages,
-        config: GenerationConfig(
-          temperature: provider.temperature,
-          maxTokens: provider.maxTokens,
-          enablePromptCacheControl: true,
-        ),
-        cancelToken: _cancel,
-      )) {
-        _progress.handle(ev);
-        if (ev is ContentDelta) buf.write(ev.text);
-      }
-      unawaited(
-        ref
-            .read(tokenUsageLedgerProvider.notifier)
-            .recordUsage(
-              usage: _progress.lastCompletedUsage,
-              category: UsageCategory.outline,
-              provider: provider,
-              novelId: widget.novelId,
-              effort: _batchEffort,
+
+    final doneCompleter = Completer<void>();
+    taskCenter.startTask(
+      key: taskKey,
+      title: '批量细纲（$volumeName）',
+      detail: '正在生成 ${batch.length} 章细纲…',
+      novelId: novelId,
+      targetSection: 1,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          final buf = StringBuffer();
+          UsageReport? turnUsage;
+          await for (final ev in client.streamChat(
+            messages,
+            config: GenerationConfig(
+              temperature: provider.temperature,
+              maxTokens: provider.maxTokens,
+              enablePromptCacheControl: true,
             ),
-      );
-      final parsed = LLMJSONParser.decodeList<Map<String, dynamic>>(
-        buf.toString(),
-        (e) => e is Map ? Map<String, dynamic>.from(e) : <String, dynamic>{},
-      );
-      if (parsed == null || parsed.isEmpty) {
-        if (mounted) {
-          showZmSnackBar(context, '批量细纲 JSON 解析失败，请重试', isError: true);
-        }
-        return;
-      }
-      final db = ref.read(appDatabaseProvider);
-      final knownChars = (await db.getCharacters(widget.novelId))
-          .map((c) => CreationSessionEngine.stripNameDecoration(c.name))
-          .where((n) => n.isNotEmpty)
-          .toSet();
-      var nextCharOrder = knownChars.length;
-      const uuid = Uuid();
-
-      // 优先标题精准/去序号前缀匹配，未命中条目再按顺序补位写入剩余目标章
-      final remainingTargets = [...batch];
-      final unmatchedItems = <Map<String, dynamic>>[];
-      var written = 0;
-
-      Future<void> writeMatch(
-        ChapterBundle target,
-        Map<String, dynamic> match,
-      ) async {
-        final outline = match['detailed_outline']?.toString().trim() ?? '';
-        if (outline.isEmpty) return;
-        final cardsRaw = match['scene_cards'];
-        final cards = cardsRaw is List
-            ? cardsRaw.map(SceneCard.fromJson).where((c) => !c.isEmpty).toList()
-            : <SceneCard>[];
-        await repo.updateChapterOutline(
-          novelId: widget.novelId,
-          chapterId: target.chapter.id,
-          detailedOutline: outline,
-          sceneCards: cards.isEmpty ? null : cards,
-        );
-        written++;
-
-        final ncRaw = match['new_characters'] ?? match['newCharacters'];
-        if (ncRaw is List) {
-          for (final rawChar in ncRaw) {
-            final c = BlueprintCharacter.fromJson(rawChar);
-            final cName = c.name?.trim() ?? '';
-            final norm = CreationSessionEngine.stripNameDecoration(cName);
-            if (norm.isEmpty || knownChars.contains(norm)) continue;
-            final roleText = (c.role ?? '').trim().isNotEmpty
-                ? c.role!.trim()
-                : '单元配角';
-            await db.upsertCharacter(
-              CharactersCompanion.insert(
-                id: uuid.v4(),
-                novelId: widget.novelId,
-                name: cName,
-                role: Value(roleText),
-                appearance: Value(c.appearance?.trim()),
-                personality: Value(c.personality?.trim()),
-                background: Value('书中定位：$roleText'),
-                currentGoal: Value(c.goal?.trim()),
-                isSceneRelevant: const Value(false),
-                sortOrder: Value(nextCharOrder++),
+            cancelToken: handle.cancelToken,
+          )) {
+            if (mounted) _progress.handle(ev);
+            switch (ev) {
+              case StreamRetryReset():
+                buf.clear();
+                turnUsage = null;
+                handle.update(
+                  detail: '批量细纲（波动重试 ${ev.attempt}/${ev.maxRetries}）…',
+                );
+              case ContentDelta(:final text):
+                buf.write(text);
+              case UsageReport():
+                turnUsage = ev;
+              case ReasoningDelta():
+                break;
+            }
+          }
+          turnUsage ??= mounted ? _progress.lastCompletedUsage : null;
+          if (turnUsage != null) {
+            unawaited(
+              ledger.recordUsage(
+                usage: turnUsage,
+                category: UsageCategory.outline,
+                provider: provider,
+                novelId: novelId,
+                effort: effort,
               ),
             );
-            knownChars.add(norm);
           }
-        }
-      }
+          if (handle.isCancelled) return;
 
-      for (final m in parsed) {
-        final outline = m['detailed_outline']?.toString().trim() ?? '';
-        if (outline.isEmpty) continue;
-        final rawTitle = m['title']?.toString() ?? '';
-        final hitIdx = remainingTargets.indexWhere(
-          (t) =>
-              _normalize(rawTitle) == _normalize(t.chapter.title) ||
-              _normalize(CreationSessionEngine.stripOrdinalPrefix(rawTitle)) ==
-                  _normalize(
-                    CreationSessionEngine.stripOrdinalPrefix(t.chapter.title),
+          final parsed = LLMJSONParser.decodeList<Map<String, dynamic>>(
+            buf.toString(),
+            (e) => e is Map ? Map<String, dynamic>.from(e) : <String, dynamic>{},
+          );
+          if (parsed == null || parsed.isEmpty) {
+            if (mounted) {
+              showZmSnackBar(context, '批量细纲 JSON 解析失败，请重试', isError: true);
+            }
+            return;
+          }
+
+          final existingChars = await db.getCharacters(novelId);
+          final charIdByNorm = <String, String>{};
+          for (final c in existingChars) {
+            final norm = CreationSessionEngine.stripNameDecoration(c.name);
+            if (norm.isNotEmpty) charIdByNorm[norm] = c.id;
+          }
+          final existingRels = await db.getCharacterRelations(novelId);
+          final seenRelKeys = <String>{
+            for (final r in existingRels)
+              '${r.sourceCharacterId}::${r.targetCharacterId}::${r.line}',
+          };
+          var nextCharOrder = existingChars.length;
+          const uuid = Uuid();
+          final now = DateTime.now();
+
+          final pendingRelations = <BlueprintRelation>[];
+          final remainingTargets = [...batch];
+          final unmatchedItems = <Map<String, dynamic>>[];
+          var written = 0;
+
+          Future<void> writeMatch(
+            ChapterBundle target,
+            Map<String, dynamic> match,
+          ) async {
+            final outline = match['detailed_outline']?.toString().trim() ?? '';
+            if (outline.isEmpty) return;
+            final cardsRaw = match['scene_cards'];
+            final cards = cardsRaw is List
+                ? cardsRaw
+                      .map(SceneCard.fromJson)
+                      .where((c) => !c.isEmpty)
+                      .toList()
+                : <SceneCard>[];
+            await repo.updateChapterOutline(
+              novelId: novelId,
+              chapterId: target.chapter.id,
+              detailedOutline: outline,
+              sceneCards: cards.isEmpty ? null : cards,
+            );
+            written++;
+
+            final ncRaw = match['new_characters'] ?? match['newCharacters'];
+            if (ncRaw is List) {
+              for (final rawChar in ncRaw) {
+                final c = BlueprintCharacter.fromJson(rawChar);
+                final cName = c.name?.trim() ?? '';
+                final norm = CreationSessionEngine.stripNameDecoration(cName);
+                if (norm.isEmpty || charIdByNorm.containsKey(norm)) continue;
+                final roleText = (c.role ?? '').trim().isNotEmpty
+                    ? c.role!.trim()
+                    : '单元配角';
+                final newId = uuid.v4();
+                await db.upsertCharacter(
+                  CharactersCompanion.insert(
+                    id: newId,
+                    novelId: novelId,
+                    name: cName,
+                    role: Value(roleText),
+                    appearance: Value(c.appearance?.trim()),
+                    personality: Value(c.personality?.trim()),
+                    background: Value('书中定位：$roleText'),
+                    currentGoal: Value(c.goal?.trim()),
+                    isSceneRelevant: const Value(false),
+                    sortOrder: Value(nextCharOrder++),
                   ),
-        );
-        if (hitIdx >= 0) {
-          final target = remainingTargets.removeAt(hitIdx);
-          await writeMatch(target, m);
-        } else {
-          unmatchedItems.add(m);
+                );
+                charIdByNorm[norm] = newId;
+              }
+            }
+
+            final nrRaw =
+                match['new_relations'] ??
+                match['newRelations'] ??
+                match['relations'];
+            if (nrRaw is List) {
+              for (final rawRel in nrRaw) {
+                pendingRelations.add(BlueprintRelation.fromJson(rawRel));
+              }
+            }
+          }
+
+          for (final m in parsed) {
+            final outline = m['detailed_outline']?.toString().trim() ?? '';
+            if (outline.isEmpty) continue;
+            final rawTitle = m['title']?.toString() ?? '';
+            final hitIdx = remainingTargets.indexWhere(
+              (t) =>
+                  _normalize(rawTitle) == _normalize(t.chapter.title) ||
+                  _normalize(CreationSessionEngine.stripOrdinalPrefix(rawTitle)) ==
+                      _normalize(
+                        CreationSessionEngine.stripOrdinalPrefix(
+                          t.chapter.title,
+                        ),
+                      ),
+            );
+            if (hitIdx >= 0) {
+              final target = remainingTargets.removeAt(hitIdx);
+              await writeMatch(target, m);
+            } else {
+              unmatchedItems.add(m);
+            }
+          }
+          for (final m in unmatchedItems) {
+            if (remainingTargets.isEmpty) break;
+            final target = remainingTargets.removeAt(0);
+            await writeMatch(target, m);
+          }
+
+          for (final rel in pendingRelations) {
+            final srcNorm = CreationSessionEngine.stripNameDecoration(
+              rel.source ?? '',
+            );
+            final tgtNorm = CreationSessionEngine.stripNameDecoration(
+              rel.target ?? '',
+            );
+            final srcId = charIdByNorm[srcNorm];
+            final tgtId = charIdByNorm[tgtNorm];
+            if (srcId == null || tgtId == null || srcId == tgtId) continue;
+            final line = rel.line == '暗线' ? '暗线' : '明线';
+            final pairKey = '$srcId::$tgtId::$line';
+            final reverseKey = '$tgtId::$srcId::$line';
+            if (seenRelKeys.contains(pairKey) ||
+                seenRelKeys.contains(reverseKey)) {
+              continue;
+            }
+            seenRelKeys.add(pairKey);
+            final type = normalizeRelationType(rel.relationType);
+            final label = (rel.label ?? '').trim().isNotEmpty
+                ? rel.label!.trim()
+                : type;
+            await db.upsertCharacterRelation(
+              CharacterRelationsCompanion.insert(
+                id: uuid.v4(),
+                novelId: novelId,
+                sourceCharacterId: srcId,
+                targetCharacterId: tgtId,
+                relationType: Value(type),
+                label: label,
+                description: Value((rel.description ?? '').trim()),
+                strength: Value(rel.strength.clamp(1, 5)),
+                line: Value(line),
+                evolutionJson: const Value('[]'),
+                updatedAt: now,
+              ),
+            );
+          }
+
+          if (mounted) showZmSnackBar(context, '已批量写入 $written 章细纲');
+        } catch (e) {
+          if (mounted) showZmSnackBar(context, '批量生成失败：$e', isError: true);
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _batchRunning = false);
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
         }
-      }
-      for (final m in unmatchedItems) {
-        if (remainingTargets.isEmpty) break;
-        final target = remainingTargets.removeAt(0);
-        await writeMatch(target, m);
-      }
-      if (mounted) showZmSnackBar(context, '已批量写入 $written 章细纲');
-    } catch (e) {
-      if (mounted) showZmSnackBar(context, '批量生成失败：$e', isError: true);
-    } finally {
-      _progress.finish();
-      if (mounted) setState(() => _batchRunning = false);
-    }
+      },
+    );
+    await doneCompleter.future;
   }
 
   static String _normalize(String s) =>
@@ -521,6 +636,16 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
   @override
   Widget build(BuildContext context) {
     final db = ref.watch(appDatabaseProvider);
+    final cs = Theme.of(context).colorScheme;
+    final tasks = ref.watch(aiTaskCenterProvider);
+    final bgBatchTask = tasks
+        .where(
+          (t) =>
+              t.isRunning &&
+              t.key.startsWith('outline_batch:${widget.novelId}:'),
+        )
+        .firstOrNull;
+    final anyBatchRunning = _batchRunning || bgBatchTask != null;
     return Scaffold(
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _addVolume,
@@ -550,7 +675,7 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
                           ),
                         ),
                         onPressed:
-                            _batchRunning ? null : widget.onPlanNewVolume,
+                            anyBatchRunning ? null : widget.onPlanNewVolume,
                         icon: const Icon(Icons.auto_awesome_rounded, size: 15),
                         label: const Text(
                           'AI 规划新卷',
@@ -566,7 +691,7 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
                 EffortCompactChip(
                   value: _batchEffort,
                   provider: ref.watch(defaultProviderProvider),
-                  enabled: !_batchRunning,
+                  enabled: !anyBatchRunning,
                   onChanged: (v) => setState(() => _batchEffort = v),
                 ),
               ],
@@ -608,6 +733,52 @@ class _OutlineListPaneState extends ConsumerState<_OutlineListPane> {
                     ),
                   ),
                 ],
+              ),
+            )
+          else if (bgBatchTask != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: AppTokens.s4,
+                vertical: 6,
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.primaryContainer.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Row(
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: cs.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        bgBatchTask.detail.isEmpty
+                            ? bgBatchTask.title
+                            : '${bgBatchTask.title} · ${bgBatchTask.detail}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: () => ref
+                          .read(aiTaskCenterProvider.notifier)
+                          .cancelByKey(bgBatchTask.key),
+                      child: const Text('停止'),
+                    ),
+                  ],
+                ),
               ),
             ),
           Expanded(
@@ -955,7 +1126,7 @@ class _VolumeEditDialogState extends ConsumerState<_VolumeEditDialog> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 允许切出弹窗后继续在后台完成卷纲生成并自动保存。
     _progress.dispose();
     _nameCtrl.dispose();
     _outlineCtrl.dispose();
@@ -972,9 +1143,8 @@ class _VolumeEditDialogState extends ConsumerState<_VolumeEditDialog> {
       showZmSnackBar(context, '请先配置模型提供商', isError: true);
       return;
     }
-    final bundle = await ref
-        .read(novelRepositoryProvider)
-        .loadBundle(widget.novelId);
+    final repo = ref.read(novelRepositoryProvider);
+    final bundle = await repo.loadBundle(widget.novelId);
     if (bundle == null) return;
     final volBundle = bundle.volumes
         .where((v) => v.volume.id == widget.volume.id)
@@ -1005,51 +1175,121 @@ class _VolumeEditDialogState extends ConsumerState<_VolumeEditDialog> {
       return;
     }
 
-    setState(() => _generating = true);
-    _cancel = CancelToken();
-    _progress.begin();
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _effort,
-      );
-      final buf = StringBuffer();
-      await for (final ev in client.streamChat(
-        msgs,
-        config: GenerationConfig(
-          temperature: provider.temperature,
-          maxTokens: provider.maxTokens,
-        ),
-        cancelToken: _cancel,
-      )) {
-        _progress.handle(ev);
-        if (ev is ContentDelta) buf.write(ev.text);
-      }
-      unawaited(
-        ref
-            .read(tokenUsageLedgerProvider.notifier)
-            .recordUsage(
-              usage: _progress.lastCompletedUsage,
-              category: UsageCategory.outline,
-              provider: provider,
-              novelId: widget.novelId,
-              effort: _effort,
-            ),
-      );
-      _applyAiOutput(buf.toString());
-    } catch (e) {
-      if (mounted) showZmSnackBar(context, 'AI 生成失败：$e', isError: true);
-    } finally {
-      _progress.finish();
-      if (mounted) setState(() => _generating = false);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final novelId = widget.novelId;
+    final volumeId = widget.volume.id;
+    final volName = _nameCtrl.text.trim().isEmpty
+        ? widget.volume.name
+        : _nameCtrl.text.trim();
+    final effort = _effort;
+    final taskKey = 'outline_vol:$novelId:$volumeId';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
+      return;
     }
+
+    final cancel = CancelToken();
+    _cancel = cancel;
+    setState(() => _generating = true);
+    _progress.begin();
+    final doneCompleter = Completer<void>();
+
+    taskCenter.startTask(
+      key: taskKey,
+      title: '生成卷纲（$volName）',
+      detail: 'AI 推演卷纲与四维结构中…',
+      novelId: novelId,
+      targetSection: 1,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          final buf = StringBuffer();
+          UsageReport? turnUsage;
+          await for (final ev in client.streamChat(
+            msgs,
+            config: GenerationConfig(
+              temperature: provider.temperature,
+              maxTokens: provider.maxTokens,
+            ),
+            cancelToken: handle.cancelToken,
+          )) {
+            if (mounted) _progress.handle(ev);
+            switch (ev) {
+              case StreamRetryReset():
+                buf.clear();
+                turnUsage = null;
+                handle.update(
+                  detail: '生成卷纲（波动重试 ${ev.attempt}/${ev.maxRetries}）…',
+                );
+              case ContentDelta(:final text):
+                buf.write(text);
+              case UsageReport():
+                turnUsage = ev;
+              case ReasoningDelta():
+                break;
+            }
+          }
+          turnUsage ??= mounted ? _progress.lastCompletedUsage : null;
+          if (turnUsage != null) {
+            unawaited(
+              ledger.recordUsage(
+                usage: turnUsage,
+                category: UsageCategory.outline,
+                provider: provider,
+                novelId: novelId,
+                effort: effort,
+              ),
+            );
+          }
+          if (handle.isCancelled) return;
+          final raw = buf.toString();
+          if (mounted) {
+            _applyAiOutput(raw);
+          } else if (raw.trim().isNotEmpty) {
+            final parsed = _parseVolumeAiOutput(raw);
+            await repo.updateVolumeOutline(
+              novelId: novelId,
+              volumeId: volumeId,
+              name: volName,
+              outline: parsed.body,
+              emotionArc: parsed.arc,
+              conflictLadder: parsed.ladder,
+              infoGap: parsed.gap,
+            );
+          }
+        } catch (e) {
+          if (mounted) showZmSnackBar(context, 'AI 生成失败：$e', isError: true);
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _generating = false);
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
-  void _applyAiOutput(String raw) {
+  ({
+    String body,
+    List<String>? arc,
+    List<ConflictRung>? ladder,
+    InfoGap? gap,
+  }) _parseVolumeAiOutput(String raw) {
     final fenceRe = RegExp(r'```zm-dims\s*([\s\S]*?)```');
     final match = fenceRe.firstMatch(raw);
     var body = raw;
+    List<String>? arc;
+    List<ConflictRung>? ladder;
+    InfoGap? gap;
     if (match != null) {
       body = raw.replaceRange(match.start, match.end, '').trim();
       final payload = match.group(1) ?? '';
@@ -1058,28 +1298,36 @@ class _VolumeEditDialogState extends ConsumerState<_VolumeEditDialog> {
         if (obj is Map) {
           final arcRaw = obj['emotion_arc'];
           if (arcRaw is List && arcRaw.isNotEmpty) {
-            _arcCtrl.text = arcRaw.map((e) => e.toString()).join(' → ');
+            arc = arcRaw.map((e) => e.toString()).toList();
           }
           final ladderRaw = obj['conflict_ladder'];
           if (ladderRaw is List && ladderRaw.isNotEmpty) {
-            _ladder = [
+            ladder = [
               for (var i = 0; i < ladderRaw.length; i++)
                 ConflictRung.fromJson(ladderRaw[i], fallbackLevel: i + 1),
             ];
           }
           final gapRaw = obj['info_gap'];
           if (gapRaw != null) {
-            final gap = InfoGap.fromJson(gapRaw);
-            if (!gap.isEmpty) {
-              _gapStartCtrl.text = gap.start;
-              _gapEndCtrl.text = gap.end;
-            }
+            final parsedGap = InfoGap.fromJson(gapRaw);
+            if (!parsedGap.isEmpty) gap = parsedGap;
           }
         }
       } catch (_) {}
     }
+    return (body: body.trim(), arc: arc, ladder: ladder, gap: gap);
+  }
+
+  void _applyAiOutput(String raw) {
+    final parsed = _parseVolumeAiOutput(raw);
+    if (parsed.arc != null) _arcCtrl.text = parsed.arc!.join(' → ');
+    if (parsed.ladder != null) _ladder = parsed.ladder!;
+    if (parsed.gap != null) {
+      _gapStartCtrl.text = parsed.gap!.start;
+      _gapEndCtrl.text = parsed.gap!.end;
+    }
     setState(() {
-      _outlineCtrl.text = body.trim();
+      _outlineCtrl.text = parsed.body;
     });
   }
 
@@ -1352,7 +1600,7 @@ class _ChapterOutlineEditDialogState
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 允许关闭弹窗后继续在后台完成章细纲生成并自动保存。
     _progress.dispose();
     _titleCtrl.dispose();
     _outlineCtrl.dispose();
@@ -1366,9 +1614,8 @@ class _ChapterOutlineEditDialogState
       showZmSnackBar(context, '请先配置模型提供商', isError: true);
       return;
     }
-    final bundle = await ref
-        .read(novelRepositoryProvider)
-        .loadBundle(widget.novelId);
+    final repo = ref.read(novelRepositoryProvider);
+    final bundle = await repo.loadBundle(widget.novelId);
     if (bundle == null) return;
     final chBundle = bundle.allChaptersInOrder
         .where((c) => c.chapter.id == widget.chapter.id)
@@ -1399,59 +1646,120 @@ class _ChapterOutlineEditDialogState
       return;
     }
 
-    setState(() => _generating = true);
-    _cancel = CancelToken();
-    _progress.begin();
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _effort,
-      );
-      final buf = StringBuffer();
-      await for (final ev in client.streamChat(
-        msgs,
-        config: GenerationConfig(
-          temperature: provider.temperature,
-          maxTokens: provider.maxTokens,
-        ),
-        cancelToken: _cancel,
-      )) {
-        _progress.handle(ev);
-        if (ev is ContentDelta) buf.write(ev.text);
-      }
-      unawaited(
-        ref
-            .read(tokenUsageLedgerProvider.notifier)
-            .recordUsage(
-              usage: _progress.lastCompletedUsage,
-              category: UsageCategory.outline,
-              provider: provider,
-              novelId: widget.novelId,
-              effort: _effort,
-            ),
-      );
-      final raw = buf.toString();
-      final fenceRe = RegExp(r'```zm-scene\s*([\s\S]*?)```');
-      final match = fenceRe.firstMatch(raw);
-      var body = raw;
-      if (match != null) {
-        body = raw.replaceRange(match.start, match.end, '').trim();
-        final list = LLMJSONParser.decodeList<SceneCard>(
-          match.group(1) ?? '',
-          SceneCard.fromJson,
-        );
-        if (list != null && list.isNotEmpty) {
-          _cards = list.where((c) => !c.isEmpty).toList();
-        }
-      }
-      setState(() => _outlineCtrl.text = body.trim());
-    } catch (e) {
-      if (mounted) showZmSnackBar(context, '生成细纲失败：$e', isError: true);
-    } finally {
-      _progress.finish();
-      if (mounted) setState(() => _generating = false);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final novelId = widget.novelId;
+    final chapterId = widget.chapter.id;
+    final chapterTitle = _titleCtrl.text.trim().isEmpty
+        ? widget.chapter.title
+        : _titleCtrl.text.trim();
+    final effort = _effort;
+    final taskKey = 'outline_ch:$novelId:$chapterId';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
+      return;
     }
+
+    final cancel = CancelToken();
+    _cancel = cancel;
+    setState(() => _generating = true);
+    _progress.begin();
+    final doneCompleter = Completer<void>();
+
+    taskCenter.startTask(
+      key: taskKey,
+      title: '生成章细纲（$chapterTitle）',
+      detail: 'AI 生成章节细纲与场景卡中…',
+      novelId: novelId,
+      targetSection: 1,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          final buf = StringBuffer();
+          UsageReport? turnUsage;
+          await for (final ev in client.streamChat(
+            msgs,
+            config: GenerationConfig(
+              temperature: provider.temperature,
+              maxTokens: provider.maxTokens,
+            ),
+            cancelToken: handle.cancelToken,
+          )) {
+            if (mounted) _progress.handle(ev);
+            switch (ev) {
+              case StreamRetryReset():
+                buf.clear();
+                turnUsage = null;
+                handle.update(
+                  detail: '生成章细纲（波动重试 ${ev.attempt}/${ev.maxRetries}）…',
+                );
+              case ContentDelta(:final text):
+                buf.write(text);
+              case UsageReport():
+                turnUsage = ev;
+              case ReasoningDelta():
+                break;
+            }
+          }
+          turnUsage ??= mounted ? _progress.lastCompletedUsage : null;
+          if (turnUsage != null) {
+            unawaited(
+              ledger.recordUsage(
+                usage: turnUsage,
+                category: UsageCategory.outline,
+                provider: provider,
+                novelId: novelId,
+                effort: effort,
+              ),
+            );
+          }
+          if (handle.isCancelled) return;
+
+          final raw = buf.toString();
+          final fenceRe = RegExp(r'```zm-scene\s*([\s\S]*?)```');
+          final match = fenceRe.firstMatch(raw);
+          var body = raw;
+          List<SceneCard>? parsedCards;
+          if (match != null) {
+            body = raw.replaceRange(match.start, match.end, '').trim();
+            final list = LLMJSONParser.decodeList<SceneCard>(
+              match.group(1) ?? '',
+              SceneCard.fromJson,
+            );
+            if (list != null && list.isNotEmpty) {
+              parsedCards = list.where((c) => !c.isEmpty).toList();
+            }
+          }
+          if (mounted) {
+            if (parsedCards != null) _cards = parsedCards;
+            setState(() => _outlineCtrl.text = body.trim());
+          } else if (body.trim().isNotEmpty) {
+            await repo.updateChapterOutline(
+              novelId: novelId,
+              chapterId: chapterId,
+              title: chapterTitle,
+              detailedOutline: body.trim(),
+              sceneCards: parsedCards,
+            );
+          }
+        } catch (e) {
+          if (mounted) showZmSnackBar(context, '生成细纲失败：$e', isError: true);
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _generating = false);
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   Future<void> _save() async {

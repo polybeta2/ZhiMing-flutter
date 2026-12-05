@@ -238,8 +238,8 @@ class BlueprintActionPanel extends StatelessWidget {
                 Expanded(
                   child: Text(
                     isExpansion
-                        ? '新卷规划 · ${bp.volumes.length} 卷 · ${bp.characters.length} 角色'
-                        : '《${bp.titleSuggestion ?? '未命名蓝图'}》 · ${bp.characters.length} 角色 · ${bp.worldbuilding.length} 设定',
+                        ? '新卷规划 · ${bp.volumes.length} 卷 · ${bp.characters.length} 角色${bp.relations.isNotEmpty ? ' · ${bp.relations.length} 关系' : ''}'
+                        : '《${bp.titleSuggestion ?? '未命名蓝图'}》 · ${bp.characters.length} 角色${bp.relations.isNotEmpty ? ' · ${bp.relations.length} 关系' : ''} · ${bp.worldbuilding.length} 设定',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(fontWeight: FontWeight.w600),

@@ -42,6 +42,20 @@ abstract final class ProseChecker {
     '不容置疑的意味',
     '空气仿佛凝固',
     '空气瞬间凝固',
+    '某种程度上',
+    '不可否认的是',
+    '换句话说',
+    '从某种意义上',
+    '精密仪器',
+    '数据流般',
+  ];
+
+  static const List<String> _clicheMetaphorPhrases = [
+    '受惊的小鹿',
+    '精准的手术刀',
+    '像一把重锤',
+    '死一般的寂静',
+    '三分凉薄',
   ];
 
   static const List<String> _tidyEndingPhrases = [
@@ -66,7 +80,10 @@ abstract final class ProseChecker {
     r'像(一颗|一块|一粒)?小?石子[^。！？\n]{0,14}(投入|落入|砸进|丢进)[^。！？\n]{0,14}(涟漪|波澜)',
   );
   static final RegExp _emotionTagTailRe = RegExp(
-    r'(语气|声音|话语|语调)(中|里)?(带着|透着|夹杂着|藏着)(一丝|一抹|几分)|不容置疑的(意味|语气|口吻)',
+    r'(语气|声音|话语|语调)(中|里)?(带着|透着|夹杂着|藏着)(一丝|一抹|几分)|不容置疑的(意味|语气|口吻)|[”」][^。\n]{0,6}(语气里带着|声音里透着|眼神中闪过|话音刚落，空气)',
+  );
+  static final RegExp _xLeXActionRe = RegExp(
+    r'(顿了顿|挑了挑眉|抿了抿唇|眨了眨眼|扯了扯嘴角|眯了眯眼|舔了舔唇|勾了勾唇)',
   );
   static final RegExp _leRe = RegExp('了');
 
@@ -186,6 +203,29 @@ abstract final class ProseChecker {
         ProseIssue(
           rule: '模板动作套话',
           detail: '命中 ${clicheHits.take(4).join('、')}等，替换为符合人物的具体小动作',
+        ),
+      );
+    }
+
+    final metaphorHits = [
+      for (final p in _clicheMetaphorPhrases)
+        if (text.contains(p)) p,
+    ];
+    if (metaphorHits.isNotEmpty) {
+      issues.add(
+        ProseIssue(
+          rule: '陈腐比喻套话',
+          detail: '命中「${metaphorHits.take(3).join('、')}」，改写为直接的物理描写或白描',
+        ),
+      );
+    }
+
+    final xLeXMatches = _xLeXActionRe.allMatches(text);
+    if (xLeXMatches.length >= 3) {
+      issues.add(
+        ProseIssue(
+          rule: '高频“x了x”微动作',
+          detail: '「顿了顿/抿了抿唇/挑了挑眉」类套路水字动作出现 ${xLeXMatches.length} 次，建议改用直接动词推进',
         ),
       );
     }

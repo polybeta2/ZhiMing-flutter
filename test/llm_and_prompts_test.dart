@@ -120,13 +120,13 @@ void main() {
   });
 
   group('PromptLibrary & PromptLimits & PromptTemplates', () {
-    test('locks all critical guardrail constants & 31 built-in prompts', () {
+    test('locks all critical guardrail constants & 34 built-in prompts', () {
       expect(PromptLimits.maxOverrideChars, 20000);
       expect(PromptLimits.matchedSupplementCap, 8000);
       expect(PromptLimits.r18ModuleCharBudget, 12000);
       expect(PromptLimits.requiredFieldCap, 4000);
       expect(PromptLimits.requestWarnChars, 80000);
-      expect(PromptDefaults.builtInPrompts.length, 31);
+      expect(PromptDefaults.builtInPrompts.length, 34);
       expect(
         PromptDefaults.builtInPrompts.any((p) => p.id == PromptID.factReview),
         isTrue,
@@ -134,6 +134,24 @@ void main() {
       expect(
         PromptDefaults.builtInPrompts.any(
           (p) => p.id == PromptID.directorCinematic,
+        ),
+        isTrue,
+      );
+      expect(
+        PromptDefaults.builtInPrompts.any(
+          (p) => p.id == PromptID.directorGroundedRealism,
+        ),
+        isTrue,
+      );
+      expect(
+        PromptDefaults.builtInPrompts.any(
+          (p) => p.id == PromptID.directorWebNovel,
+        ),
+        isTrue,
+      );
+      expect(
+        PromptDefaults.builtInPrompts.any(
+          (p) => p.id == PromptID.directorDeepSeekAntiAi,
         ),
         isTrue,
       );
@@ -770,5 +788,245 @@ void main() {
         );
       },
     );
+
+    test(
+      'streamChat retries HTTP 503 up to 3 times, resets mid-stream errors, and fails fast on moderation',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        OpenAiSseClient.clearUnsupportedExtensionCache();
+        OpenAiSseClient.debugRetryBackoffs = const [
+          Duration.zero,
+          Duration.zero,
+          Duration.zero,
+        ];
+        OpenAiSseClient.enableAutoKeepAlive = false;
+        addTearDown(() {
+          OpenAiSseClient.debugRetryBackoffs = null;
+          OpenAiSseClient.enableAutoKeepAlive = true;
+        });
+
+        // 1) HTTP 503 x3 -> succeeds on 4th attempt (callCount == 4, 3 resets)
+        var mode = '503_recover';
+        final dio = Dio();
+        late final _ScriptedHttpClientAdapter adapter;
+        adapter = _ScriptedHttpClientAdapter((options, body, callIndex) async {
+          if (mode == '503_recover') {
+            if (callIndex < 3) {
+              return ResponseBody.fromString(
+                '{"error":{"message":"Service Unavailable"}}',
+                503,
+                headers: {
+                  Headers.contentTypeHeader: [Headers.jsonContentType],
+                },
+              );
+            }
+            return ResponseBody.fromString(
+              'data: {"choices":[{"delta":{"content":"第四次成功"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/event-stream'],
+              },
+            );
+          }
+          if (mode == 'midstream_recover') {
+            if (callIndex < 2) {
+              return ResponseBody.fromString(
+                'data: {"choices":[{"delta":{"content":"残缺前缀"}}]}\n\n'
+                'data: {"error":{"message":"upstream_stream_truncated"}}\n\n',
+                200,
+                headers: {
+                  Headers.contentTypeHeader: ['text/event-stream'],
+                },
+              );
+            }
+            return ResponseBody.fromString(
+              'data: {"choices":[{"delta":{"content":"完整正文"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+              200,
+              headers: {
+                Headers.contentTypeHeader: ['text/event-stream'],
+              },
+            );
+          }
+          if (mode == '503_exhaust') {
+            return ResponseBody.fromString(
+              '{"error":{"message":"Overloaded"}}',
+              503,
+              headers: {
+                Headers.contentTypeHeader: [Headers.jsonContentType],
+              },
+            );
+          }
+          if (mode == 'moderation_403') {
+            return ResponseBody.fromString(
+              '{"error":{"code":"data_inspection_failed","message":"Output data may contain inappropriate content"}}',
+              403,
+              headers: {
+                Headers.contentTypeHeader: [Headers.jsonContentType],
+              },
+            );
+          }
+          return ResponseBody.fromString(
+            'data: {"error":{"code":"content_filter","message":"blocked by moderation"}}\n\n',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/event-stream'],
+            },
+          );
+        });
+        dio.httpClientAdapter = adapter;
+
+        final client = OpenAiSseClient(
+          baseUrl: 'https://retry-test.example.com/v1',
+          apiKey: 'sk-test',
+          model: 'deepseek-test',
+          dio: dio,
+        );
+
+        final r1 = await client
+            .streamChat(
+              const [LLMMessage(role: LLMRole.user, content: 'hi')],
+              config: const GenerationConfig(),
+            )
+            .toList();
+        expect(adapter.callCount, 4);
+        expect(r1.whereType<StreamRetryReset>().length, 3);
+        expect(r1.whereType<ContentDelta>().single.text, '第四次成功');
+
+        // 2) Mid-stream error twice -> resets buffer and succeeds on 3rd attempt
+        mode = 'midstream_recover';
+        adapter.callCount = 0;
+        final buf = StringBuffer();
+        await for (final ev in client.streamChat(
+          const [LLMMessage(role: LLMRole.user, content: 'hi')],
+          config: const GenerationConfig(),
+        )) {
+          if (ev is StreamRetryReset) {
+            buf.clear();
+          } else if (ev is ContentDelta) {
+            buf.write(ev.text);
+          }
+        }
+        expect(adapter.callCount, 3);
+        expect(buf.toString(), '完整正文');
+
+        // 3) Exhausting all 3 retries (4 total attempts) throws LLMException
+        mode = '503_exhaust';
+        adapter.callCount = 0;
+        await expectLater(
+          client
+              .streamChat(
+                const [LLMMessage(role: LLMRole.user, content: 'hi')],
+                config: const GenerationConfig(),
+              )
+              .toList(),
+          throwsA(isA<LLMException>()),
+        );
+        expect(adapter.callCount, 4);
+
+        // 4) HTTP 403 moderation fails fast with 0 retries (callCount == 1)
+        mode = 'moderation_403';
+        adapter.callCount = 0;
+        await expectLater(
+          client
+              .streamChat(
+                const [LLMMessage(role: LLMRole.user, content: 'hi')],
+                config: const GenerationConfig(),
+              )
+              .toList(),
+          throwsA(isA<LLMException>()),
+        );
+        expect(adapter.callCount, 1);
+
+        // 5) In-stream moderation fails fast with 0 retries (callCount == 1)
+        mode = 'moderation_stream';
+        adapter.callCount = 0;
+        await expectLater(
+          client
+              .streamChat(
+                const [LLMMessage(role: LLMRole.user, content: 'hi')],
+                config: const GenerationConfig(),
+              )
+              .toList(),
+          throwsA(isA<LLMException>()),
+        );
+        expect(adapter.callCount, 1);
+      },
+    );
+
+    test(
+      'OpenAiSseClient acquires and releases BackgroundKeepAliveService on success and error',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        SharedPreferences.setMockInitialValues({});
+        final ka = BackgroundKeepAliveService.instance;
+        ka.resetForTest();
+        addTearDown(ka.resetForTest);
+
+        var succeed = true;
+        final dio = Dio();
+        dio.httpClientAdapter = _ScriptedHttpClientAdapter((
+          options,
+          body,
+          callIndex,
+        ) async {
+          expect(ka.activeCount, greaterThan(0));
+          if (!succeed) {
+            return ResponseBody.fromString(
+              '{"error":{"code":"data_inspection_failed","message":"blocked"}}',
+              403,
+              headers: {
+                Headers.contentTypeHeader: [Headers.jsonContentType],
+              },
+            );
+          }
+          return ResponseBody.fromString(
+            'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+            200,
+            headers: {
+              Headers.contentTypeHeader: ['text/event-stream'],
+            },
+          );
+        });
+
+        final client = OpenAiSseClient(
+          baseUrl: 'https://ka-test.example.com/v1',
+          apiKey: 'sk-test',
+          model: 'deepseek-test',
+          dio: dio,
+        );
+
+        await client
+            .streamChat(
+              const [LLMMessage(role: LLMRole.user, content: 'hi')],
+              config: const GenerationConfig(),
+            )
+            .toList();
+        expect(ka.activeCount, 0);
+
+        succeed = false;
+        await expectLater(
+          client
+              .streamChat(
+                const [LLMMessage(role: LLMRole.user, content: 'hi')],
+                config: const GenerationConfig(),
+              )
+              .toList(),
+          throwsA(isA<LLMException>()),
+        );
+        expect(ka.activeCount, 0);
+      },
+    );
+
+    test('ProseChecker detects x了x spam, cliche metaphors, and report tone', () {
+      const sample =
+          '林安顿了顿，又抿了抿唇，随即挑了挑眉，眼看对面像受惊的小鹿般退了一步。'
+          '某种程度上，他的反应宛如一台精密仪器，空气仿佛凝固了一般，实在让人感到难以理解。'
+          '“别动。”他低声道，语气里带着一丝不易察觉的试探。';
+      final rules = ProseChecker.check(sample).map((e) => e.rule).toSet();
+      expect(
+        rules,
+        containsAll(['高频“x了x”微动作', '陈腐比喻套话', '空洞抽象修饰', '动作后情绪解读尾巴']),
+      );
+    });
   });
 }

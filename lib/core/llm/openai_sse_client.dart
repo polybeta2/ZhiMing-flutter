@@ -7,6 +7,8 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:flutter/foundation.dart';
 
+import '../network/system_proxy_resolver.dart';
+import '../platform/background_keep_alive.dart';
 import 'llm_types.dart';
 
 /// OpenAI 兼容 SSE 流式客户端：
@@ -41,6 +43,15 @@ class OpenAiSseClient implements LLMClient {
     _unsupportedExtensionEndpoints.clear();
   }
 
+  /// 测试钩子：允许单测覆盖退避时长与自动保活开关。
+  @visibleForTesting
+  static List<Duration>? debugRetryBackoffs;
+
+  @visibleForTesting
+  static bool enableAutoKeepAlive = true;
+
+  static const int maxRetries = 3;
+
   String _extensionCacheKey(ReasoningEffort? effort) =>
       '$_baseUrl|${model.trim()}|${effort?.wireValue ?? 'default'}';
 
@@ -49,6 +60,72 @@ class OpenAiSseClient implements LLMClient {
     return lower.contains('reasoning_effort') ||
         lower.contains('reasoning') ||
         lower.contains('effort');
+  }
+
+  /// 判断是否为内容安全/审核拦截类错误（此类错误重试无意义，应立刻中止并明确提示用户）。
+  static bool isContentModerationError({
+    int? statusCode,
+    String? code,
+    String? type,
+    required String message,
+  }) {
+    final combined = '${code ?? ''} ${type ?? ''} $message'.toLowerCase();
+    const moderationMarkers = [
+      'data_inspection_failed',
+      'content_filter',
+      'inappropriate content',
+      'content_policy',
+      'policy_violation',
+      'safety_check',
+      'prohibited_content',
+      'sensitive',
+      'moderation',
+      'unsafe',
+      '内容安全',
+      '审核',
+      '违禁',
+      '敏感内容',
+    ];
+    for (final m in moderationMarkers) {
+      if (combined.contains(m)) return true;
+    }
+    if (statusCode == 403 &&
+        (combined.contains('policy') ||
+            combined.contains('safety') ||
+            combined.contains('blocked') ||
+            combined.contains('filter') ||
+            combined.contains('content'))) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 判断流中错误帧是否属于确定性不可重试错误（内容审核 / 鉴权失败 / 余额不足 / 超长上下文 / 模型不存在）。
+  static bool isNonRetryableInStreamError(InStreamErrorDetail detail) {
+    if (isContentModerationError(
+      code: detail.code,
+      type: detail.type,
+      message: detail.message,
+    )) {
+      return true;
+    }
+    final combined =
+        '${detail.code ?? ''} ${detail.type ?? ''} ${detail.message}'
+            .toLowerCase();
+    const nonRetryableMarkers = [
+      'invalid_api_key',
+      'authentication',
+      'unauthorized',
+      'insufficient_quota',
+      'billing',
+      'context_length_exceeded',
+      'model_not_found',
+      'invalid_request_error',
+    ];
+    for (final m in nonRetryableMarkers) {
+      if (combined.contains(m)) return true;
+    }
+    return false;
   }
 
   static Dio _createDio(String? proxyUrl) {
@@ -61,17 +138,21 @@ class OpenAiSseClient implements LLMClient {
       ),
     );
     final trimmedProxy = proxyUrl?.trim();
-    if (trimmedProxy != null && trimmedProxy.isNotEmpty) {
-      dio.httpClientAdapter = IOHttpClientAdapter(
-        createHttpClient: () {
-          final client = HttpClient();
-          final cleaned = trimmedProxy
-              .replaceFirst(RegExp(r'^https?://', caseSensitive: false), '');
+    dio.httpClientAdapter = IOHttpClientAdapter(
+      createHttpClient: () {
+        final client = HttpClient();
+        if (trimmedProxy != null && trimmedProxy.isNotEmpty) {
+          final cleaned = trimmedProxy.replaceFirst(
+            RegExp(r'^https?://', caseSensitive: false),
+            '',
+          );
           client.findProxy = (_) => 'PROXY $cleaned';
-          return client;
-        },
-      );
-    }
+        } else {
+          client.findProxy = SystemProxyResolver.instance.findProxyForUri;
+        }
+        return client;
+      },
+    );
     return dio;
   }
 
@@ -146,197 +227,286 @@ class OpenAiSseClient implements LLMClient {
         (resolvedConfig.enablePromptCacheControl &&
             _supportsExplicitCacheControl);
 
-    const maxPreTokenAttempts = 3;
-    for (var attempt = 0; attempt < maxPreTokenAttempts; attempt++) {
-      if (cancelToken?.isCancelled ?? false) return;
-      // 仅以实际输出正文（ContentDelta）作为不可重放分界线；思考流中断可安全重连重试
-      var yieldedContent = false;
+    if ((proxyUrl ?? '').trim().isEmpty) {
+      await SystemProxyResolver.instance.refresh();
+    }
+    final useKeepAlive = enableAutoKeepAlive;
+    if (useKeepAlive) {
+      await BackgroundKeepAliveService.instance.acquire();
+    }
+    try {
+      const totalAttempts = 1 + maxRetries;
+      for (var attempt = 0; attempt < totalAttempts; attempt++) {
+        if (cancelToken?.isCancelled ?? false) return;
+        var yieldedAnyDelta = false;
 
-      final effectiveConfig = allowOptionalExtensions
-          ? resolvedConfig
-          : GenerationConfig(
-              temperature: resolvedConfig.temperature,
-              maxTokens: resolvedConfig.maxTokens,
-              includeUsage: resolvedConfig.includeUsage,
-            );
-      final useCache =
-          allowOptionalExtensions &&
-          effectiveConfig.enablePromptCacheControl &&
-          _supportsExplicitCacheControl;
-      final body = buildRequestBody(
-        model: model,
-        messages: messages,
-        config: effectiveConfig,
-        useExplicitCacheControl: useCache,
-      );
-
-      Response<ResponseBody> response;
-      try {
-        response = await _dio.postUri<ResponseBody>(
-          uri,
-          data: body,
-          cancelToken: cancelToken,
-          options: Options(
-            responseType: ResponseType.stream,
-            validateStatus: (_) => true,
-            headers: {
-              'Content-Type': 'application/json',
-              'Accept': 'text/event-stream',
-              'Authorization': 'Bearer $apiKey',
-            },
-          ),
-        );
-      } on DioException catch (e) {
-        if (CancelToken.isCancel(e)) return;
-        final isLast = attempt == maxPreTokenAttempts - 1;
-        if (!isLast && _isRetryableDio(e)) {
-          await _retryBackoff(attempt, cancelToken);
-          continue;
-        }
-        final detail = e.error?.toString() ?? e.message ?? e.type.name;
-        throw LLMException(
-          LLMException.redactCredentials('网络请求失败（${e.type.name}）：$detail'),
-        );
-      }
-
-      final status = response.statusCode ?? 0;
-      final streamBody = response.data;
-      if (streamBody == null) {
-        if (attempt < maxPreTokenAttempts - 1) {
-          await _retryBackoff(attempt, cancelToken);
-          continue;
-        }
-        throw LLMException.httpStatus(status, '响应体为空');
-      }
-
-      if (status != 200) {
-        final buffer = StringBuffer();
-        await for (final chunk in streamBody.stream) {
-          buffer.write(utf8.decode(chunk, allowMalformed: true));
-          if (buffer.length >= 4096) {
-            buffer.write('……');
-            break;
-          }
-        }
-        if ((status == 400 || status == 422) &&
+        final effectiveConfig = allowOptionalExtensions
+            ? resolvedConfig
+            : GenerationConfig(
+                temperature: resolvedConfig.temperature,
+                maxTokens: resolvedConfig.maxTokens,
+                includeUsage: resolvedConfig.includeUsage,
+              );
+        final useCache =
             allowOptionalExtensions &&
-            hasOptionalExtensions) {
+            effectiveConfig.enablePromptCacheControl &&
+            _supportsExplicitCacheControl;
+        final body = buildRequestBody(
+          model: model,
+          messages: messages,
+          config: effectiveConfig,
+          useExplicitCacheControl: useCache,
+        );
+
+        Response<ResponseBody> response;
+        try {
+          response = await _dio.postUri<ResponseBody>(
+            uri,
+            data: body,
+            cancelToken: cancelToken,
+            options: Options(
+              responseType: ResponseType.stream,
+              validateStatus: (_) => true,
+              headers: {
+                'Content-Type': 'application/json',
+                'Accept': 'text/event-stream',
+                'Authorization': 'Bearer $apiKey',
+              },
+            ),
+          );
+        } on DioException catch (e) {
+          if (CancelToken.isCancel(e)) return;
+          final isLast = attempt >= maxRetries;
+          if (!isLast && _isRetryableDio(e)) {
+            yield StreamRetryReset(
+              attempt: attempt + 1,
+              maxRetries: maxRetries,
+              reason: e.type.name,
+            );
+            await _retryBackoff(attempt, cancelToken);
+            continue;
+          }
+          final detail = e.error?.toString() ?? e.message ?? e.type.name;
+          throw LLMException(
+            LLMException.redactCredentials('网络请求失败（${e.type.name}）：$detail'),
+          );
+        }
+
+        final status = response.statusCode ?? 0;
+        final streamBody = response.data;
+        if (streamBody == null) {
+          if (attempt < maxRetries) {
+            yield StreamRetryReset(
+              attempt: attempt + 1,
+              maxRetries: maxRetries,
+              reason: 'HTTP $status empty body',
+            );
+            await _retryBackoff(attempt, cancelToken);
+            continue;
+          }
+          throw LLMException.httpStatus(status, '响应体为空');
+        }
+
+        if (status != 200) {
+          final buffer = StringBuffer();
+          await for (final chunk in streamBody.stream) {
+            buffer.write(utf8.decode(chunk, allowMalformed: true));
+            if (buffer.length >= 4096) {
+              buffer.write('……');
+              break;
+            }
+          }
           final errBody = buffer.toString();
-          // 扩展高档位（Xhigh / Max / Ultra）被端点明确拒绝时，直接给出清晰提示便于用户改选可用档位，
-          // 不静默吞掉也不污染标准档位缓存。
-          if (resolvedEffort != null &&
-              resolvedEffort.isExtendedTier &&
-              _looksLikeEffortRejection(errBody)) {
+          if (isContentModerationError(statusCode: status, message: errBody)) {
             final safe = LLMException.redactCredentials(errBody);
-            final clipped = safe.length > 200
-                ? '${safe.substring(0, 200)}…'
+            final clipped = safe.length > 220
+                ? '${safe.substring(0, 220)}…'
                 : safe;
             throw LLMException(
-              '当前 API 端点不支持 Effort「${resolvedEffort.label}」'
-              '（${resolvedEffort.wireValue}），请在 Effort 选择条改选其他档位。'
-              '服务端返回：$clipped',
+              '上游服务商内容审核拦截（$status）：$clipped（已中止重试，建议切换模型/通道或调整措辞）',
               statusCode: status,
             );
           }
-          if (attempt < maxPreTokenAttempts - 1) {
-            _unsupportedExtensionEndpoints.add(extCacheKey);
-            allowOptionalExtensions = false;
+          if ((status == 400 || status == 422) &&
+              allowOptionalExtensions &&
+              hasOptionalExtensions) {
+            // 扩展高档位（Xhigh / Max / Ultra）被端点明确拒绝时，直接给出清晰提示便于用户改选可用档位，
+            // 不静默吞掉也不污染标准档位缓存。
+            if (resolvedEffort != null &&
+                resolvedEffort.isExtendedTier &&
+                _looksLikeEffortRejection(errBody)) {
+              final safe = LLMException.redactCredentials(errBody);
+              final clipped = safe.length > 200
+                  ? '${safe.substring(0, 200)}…'
+                  : safe;
+              throw LLMException(
+                '当前 API 端点不支持 Effort「${resolvedEffort.label}」'
+                '（${resolvedEffort.wireValue}），请在 Effort 选择条改选其他档位。'
+                '服务端返回：$clipped',
+                statusCode: status,
+              );
+            }
+            if (attempt < maxRetries) {
+              _unsupportedExtensionEndpoints.add(extCacheKey);
+              allowOptionalExtensions = false;
+              continue;
+            }
+          }
+          if (attempt < maxRetries && _isRetryableStatus(status)) {
+            yield StreamRetryReset(
+              attempt: attempt + 1,
+              maxRetries: maxRetries,
+              reason: 'HTTP $status',
+            );
+            await _retryBackoff(attempt, cancelToken);
             continue;
           }
+          throw LLMException.httpStatus(status, errBody);
         }
-        if (attempt < maxPreTokenAttempts - 1 && _isRetryableStatus(status)) {
+
+        final lineStream = streamBody.stream
+            .cast<List<int>>()
+            .transform(const Utf8Decoder(allowMalformed: true))
+            .transform(const LineSplitter());
+
+        var contentChars = 0;
+        var reasoningChars = 0;
+        String? finishReason;
+
+        try {
+          await for (final line in lineStream) {
+            if (cancelToken?.isCancelled ?? false) return;
+            if (!line.startsWith('data:')) continue;
+            final payload = line.substring(5).trim();
+            if (payload.isEmpty) continue;
+            if (payload == '[DONE]') break;
+
+            final errorDetail = extractInStreamErrorDetail(payload);
+            if (errorDetail != null) {
+              if (isContentModerationError(
+                code: errorDetail.code,
+                type: errorDetail.type,
+                message: errorDetail.message,
+              )) {
+                final codeTag = errorDetail.code != null
+                    ? '（${errorDetail.code}）'
+                    : '';
+                throw LLMException(
+                  '上游服务商内容审核拦截$codeTag：${LLMException.redactCredentials(errorDetail.message)}（已中止重试，建议切换模型/通道或调整措辞）',
+                  statusCode: 403,
+                );
+              }
+              if (isNonRetryableInStreamError(errorDetail)) {
+                throw LLMException.httpStatus(400, errorDetail.message);
+              }
+              if (attempt < maxRetries) {
+                throw _TransientStreamRetrySignal(errorDetail.message);
+              }
+              throw LLMException.httpStatus(503, errorDetail.message);
+            }
+            final chunkFinish = extractFinishReason(payload);
+            if (chunkFinish != null) {
+              finishReason = chunkFinish;
+            }
+            for (final event in extractEvents(payload)) {
+              if (event is ContentDelta && event.text.isNotEmpty) {
+                yieldedAnyDelta = true;
+                contentChars += event.text.length;
+                yield event;
+              } else if (event is ReasoningDelta && event.text.isNotEmpty) {
+                yieldedAnyDelta = true;
+                reasoningChars += event.text.length;
+                yield event;
+              } else if (event is UsageReport) {
+                yield (event.finishReason == null && finishReason != null)
+                    ? UsageReport(
+                        promptTokens: event.promptTokens,
+                        completionTokens: event.completionTokens,
+                        cachedTokens: event.cachedTokens,
+                        reasoningTokens: event.reasoningTokens,
+                        cacheCreationTokens: event.cacheCreationTokens,
+                        finishReason: finishReason,
+                      )
+                    : event;
+              } else {
+                yield event;
+              }
+            }
+          }
+          if (finishReason != null &&
+              const {'content_filter', 'sensitive', 'safety'}.contains(
+                finishReason.toLowerCase(),
+              )) {
+            throw LLMException(
+              '上游模型触发内容安全过滤（finish_reason=$finishReason），输出已被截断，建议切换模型/通道或调整措辞。',
+              statusCode: 403,
+            );
+          }
+          if (contentChars == 0 &&
+              reasoningChars > 0 &&
+              finishReason == 'length') {
+            throw LLMException(
+              '模型思考过程（$reasoningChars 字）耗尽了最大输出上限（${effectiveConfig.maxTokens} tokens），导致正文输出为空。建议在「设置 → 推理思考模式」选择「智能分级（推荐）」或调大模型的最大输出 Token。',
+            );
+          }
+          return;
+        } on _TransientStreamRetrySignal catch (sig) {
+          if (yieldedAnyDelta) {
+            yield StreamRetryReset(
+              attempt: attempt + 1,
+              maxRetries: maxRetries,
+              reason: sig.reason,
+            );
+          }
           await _retryBackoff(attempt, cancelToken);
           continue;
-        }
-        throw LLMException.httpStatus(status, buffer.toString());
-      }
-
-      final lineStream = streamBody.stream
-          .cast<List<int>>()
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter());
-
-      var contentChars = 0;
-      var reasoningChars = 0;
-      String? finishReason;
-
-      try {
-        await for (final line in lineStream) {
-          if (cancelToken?.isCancelled ?? false) return;
-          if (!line.startsWith('data:')) continue;
-          final payload = line.substring(5).trim();
-          if (payload.isEmpty) continue;
-          if (payload == '[DONE]') break;
-
-          final errorText = extractInStreamError(payload);
-          if (errorText != null) {
-            if (!yieldedContent && attempt < maxPreTokenAttempts - 1) {
-              throw _PreTokenRetrySignal(errorText);
+        } on DioException catch (e) {
+          if (CancelToken.isCancel(e)) return;
+          final detail = e.error?.toString() ?? e.message ?? e.type.name;
+          if (attempt < maxRetries) {
+            if (yieldedAnyDelta) {
+              yield StreamRetryReset(
+                attempt: attempt + 1,
+                maxRetries: maxRetries,
+                reason: detail,
+              );
             }
-            throw LLMException.httpStatus(500, errorText);
+            await _retryBackoff(attempt, cancelToken);
+            continue;
           }
-          final chunkFinish = extractFinishReason(payload);
-          if (chunkFinish != null) {
-            finishReason = chunkFinish;
-          }
-          for (final event in extractEvents(payload)) {
-            if (event is ContentDelta && event.text.isNotEmpty) {
-              yieldedContent = true;
-              contentChars += event.text.length;
-              yield event;
-            } else if (event is ReasoningDelta && event.text.isNotEmpty) {
-              reasoningChars += event.text.length;
-              yield event;
-            } else if (event is UsageReport) {
-              yield (event.finishReason == null && finishReason != null)
-                  ? UsageReport(
-                      promptTokens: event.promptTokens,
-                      completionTokens: event.completionTokens,
-                      cachedTokens: event.cachedTokens,
-                      reasoningTokens: event.reasoningTokens,
-                      cacheCreationTokens: event.cacheCreationTokens,
-                      finishReason: finishReason,
-                    )
-                  : event;
-            } else {
-              yield event;
-            }
-          }
-        }
-        if (contentChars == 0 &&
-            reasoningChars > 0 &&
-            finishReason == 'length') {
           throw LLMException(
-            '模型思考过程（$reasoningChars 字）耗尽了最大输出上限（${effectiveConfig.maxTokens} tokens），导致正文输出为空。建议在「设置 → 推理思考模式」选择「智能分级（推荐）」或调大模型的最大输出 Token。',
+            LLMException.redactCredentials('流式读取中断（${e.type.name}）：$detail'),
           );
+        } catch (e) {
+          if (e is LLMException) rethrow;
+          if (attempt < maxRetries) {
+            if (yieldedAnyDelta) {
+              yield StreamRetryReset(
+                attempt: attempt + 1,
+                maxRetries: maxRetries,
+                reason: '$e',
+              );
+            }
+            await _retryBackoff(attempt, cancelToken);
+            continue;
+          }
+          throw LLMException(LLMException.redactCredentials('流式读取异常：$e'));
         }
-        return;
-      } on _PreTokenRetrySignal {
-        await _retryBackoff(attempt, cancelToken);
-        continue;
-      } on DioException catch (e) {
-        if (CancelToken.isCancel(e)) return;
-        if (!yieldedContent && attempt < maxPreTokenAttempts - 1) {
-          await _retryBackoff(attempt, cancelToken);
-          continue;
-        }
-        final detail = e.error?.toString() ?? e.message ?? e.type.name;
-        throw LLMException(
-          LLMException.redactCredentials('流式读取中断（${e.type.name}）：$detail'),
-        );
-      } catch (e) {
-        if (e is LLMException) rethrow;
-        if (!yieldedContent && attempt < maxPreTokenAttempts - 1) {
-          await _retryBackoff(attempt, cancelToken);
-          continue;
-        }
-        throw LLMException(LLMException.redactCredentials('流式读取异常：$e'));
+      }
+    } finally {
+      if (useKeepAlive) {
+        await BackgroundKeepAliveService.instance.release();
       }
     }
   }
 
   static bool _isRetryableStatus(int code) =>
-      code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+      code == 408 ||
+      code == 429 ||
+      code == 500 ||
+      code == 502 ||
+      code == 503 ||
+      code == 504;
 
   static bool _isRetryableDio(DioException e) => switch (e.type) {
     DioExceptionType.connectionTimeout ||
@@ -351,10 +521,21 @@ class OpenAiSseClient implements LLMClient {
     int attempt,
     CancelToken? cancelToken,
   ) async {
-    final ms = attempt == 0 ? 1200 : 2500;
+    final schedule =
+        debugRetryBackoffs ??
+        const [
+          Duration(milliseconds: 1200),
+          Duration(milliseconds: 2500),
+          Duration(milliseconds: 4000),
+        ];
+    final target =
+        attempt < schedule.length ? schedule[attempt] : schedule.last;
+    final ms = target.inMilliseconds;
+    if (ms <= 0) return;
     for (var elapsed = 0; elapsed < ms; elapsed += 200) {
       if (cancelToken?.isCancelled ?? false) return;
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      final step = math.min(200, ms - elapsed);
+      await Future<void>.delayed(Duration(milliseconds: step));
     }
   }
 
@@ -374,6 +555,8 @@ class OpenAiSseClient implements LLMClient {
     )) {
       if (event is ContentDelta) {
         buffer.write(event.text);
+      } else if (event is StreamRetryReset) {
+        buffer.clear();
       } else if (event is ReasoningDelta && event.text.isNotEmpty) {
         sawReasoning = true;
       }
@@ -394,6 +577,9 @@ class OpenAiSseClient implements LLMClient {
     ({List<String> modelIds, Map<String, EffortCapabilities> capabilities})
   >
   fetchModelsWithCapabilities({CancelToken? cancelToken}) async {
+    if ((proxyUrl ?? '').trim().isEmpty) {
+      await SystemProxyResolver.instance.refresh();
+    }
     final uri = _buildEndpoint('models');
     final response = await _dio.getUri<dynamic>(
       uri,
@@ -704,8 +890,8 @@ class OpenAiSseClient implements LLMClient {
     return events;
   }
 
-  /// 流中错误帧识别：`{"error": ...}` 且无 choices
-  static String? extractInStreamError(String payload) {
+  /// 流中错误帧识别（保留 code/type/message，供内容审查快速失败与瞬态错误重试判断）
+  static InStreamErrorDetail? extractInStreamErrorDetail(String payload) {
     dynamic decoded;
     try {
       decoded = jsonDecode(payload);
@@ -716,15 +902,40 @@ class OpenAiSseClient implements LLMClient {
     if (decoded.containsKey('choices')) return null;
     final err = decoded['error'];
     if (err == null) return null;
-    if (err is Map && err['message'] is String) {
-      final msg = err['message'] as String;
-      if (msg.isNotEmpty) return msg;
+    if (err is Map) {
+      final code = err['code']?.toString().trim();
+      final type = err['type']?.toString().trim();
+      final rawMsg = err['message']?.toString().trim();
+      final msg = (rawMsg != null && rawMsg.isNotEmpty)
+          ? rawMsg
+          : err.toString();
+      return InStreamErrorDetail(
+        code: (code == null || code.isEmpty) ? null : code,
+        type: (type == null || type.isEmpty) ? null : type,
+        message: msg,
+      );
     }
-    return err.toString();
+    return InStreamErrorDetail(message: err.toString());
   }
+
+  /// 流中错误帧识别：`{"error": ...}` 且无 choices
+  static String? extractInStreamError(String payload) =>
+      extractInStreamErrorDetail(payload)?.message;
 }
 
-class _PreTokenRetrySignal implements Exception {
-  const _PreTokenRetrySignal(this.reason);
+class InStreamErrorDetail {
+  const InStreamErrorDetail({
+    this.code,
+    this.type,
+    required this.message,
+  });
+
+  final String? code;
+  final String? type;
+  final String message;
+}
+
+class _TransientStreamRetrySignal implements Exception {
+  const _TransientStreamRetrySignal(this.reason);
   final String reason;
 }

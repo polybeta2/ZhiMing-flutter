@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -5,11 +7,22 @@ import 'package:uuid/uuid.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/database/novel_repository.dart';
+import '../../core/llm/llm_json_parser.dart';
+import '../../core/llm/llm_types.dart';
+import '../../core/llm/provider_client_factory.dart';
+import '../../core/llm/token_usage_ledger.dart';
+import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/widgets/character_graph_canvas.dart';
 import '../../core/widgets/r18_toggle_tile.dart';
 import '../../core/widgets/zm_widgets.dart';
+import '../../domain/creation/creation_session_engine.dart'
+    show CreationSessionEngine;
+import '../../domain/models/blueprint_models.dart' show BlueprintRelation;
 import '../../domain/models/novel_domain.dart';
+import '../../domain/models/source_profile_models.dart'
+    show normalizeRelationType;
 import '../../domain/writing/writing_director_config.dart';
 
 /// 作品设定集：将原版散落的「基本信息/文风/R18」「角色卡」「世界观」统一收口为单页三段切换
@@ -466,37 +479,20 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                           style: Theme.of(context).textTheme.labelLarge,
                         ),
                         const SizedBox(height: 8),
-                        SizedBox(
-                          width: double.infinity,
-                          child: SegmentedButton<ProseCameraMode>(
-                            showSelectedIcon: false,
-                            style: MediaQuery.sizeOf(context).width < 480
-                                ? const ButtonStyle(
-                                    visualDensity: VisualDensity.compact,
-                                    padding: WidgetStatePropertyAll(
-                                      EdgeInsets.symmetric(horizontal: 4),
-                                    ),
-                                    textStyle: WidgetStatePropertyAll(
-                                      TextStyle(fontSize: 12),
-                                    ),
-                                  )
-                                : null,
-                            segments: [
-                              for (final m in ProseCameraMode.values)
-                                ButtonSegment(
-                                  value: m,
-                                  label: Text(
-                                    m.label,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            for (final m in ProseCameraMode.values)
+                              ChoiceChip(
+                                label: Text(m.label),
+                                selected: directorCfg.cameraMode == m,
+                                visualDensity: VisualDensity.compact,
+                                onSelected: (_) => directorNotifier.update(
+                                  (c) => c.copyWith(cameraMode: m),
                                 ),
-                            ],
-                            selected: {directorCfg.cameraMode},
-                            onSelectionChanged: (s) => directorNotifier.update(
-                              (c) => c.copyWith(cameraMode: s.first),
-                            ),
-                          ),
+                              ),
+                          ],
                         ),
                         const SizedBox(height: 6),
                         Text(
@@ -519,6 +515,18 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                           value: directorCfg.livingHumanFeel,
                           onChanged: (v) => directorNotifier.update(
                             (c) => c.copyWith(livingHumanFeel: v),
+                          ),
+                        ),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('DeepSeek 深度去味（狐神精粹）'),
+                          subtitle: const Text(
+                            '严禁对称排比、陈腐套喻、高频“x了x”水字动作与对话后心理注解尾巴（未开 0 Token）',
+                            style: TextStyle(fontSize: 12),
+                          ),
+                          value: directorCfg.deepseekAntiAiCraft,
+                          onChanged: (v) => directorNotifier.update(
+                            (c) => c.copyWith(deepseekAntiAiCraft: v),
                           ),
                         ),
                         SwitchListTile(
@@ -1325,9 +1333,212 @@ class _RelationGraphPane extends ConsumerWidget {
     await ref.read(novelRepositoryProvider).touchNovel(novelId);
   }
 
+  Future<void> _aiGenerateRelations(
+    BuildContext context,
+    WidgetRef ref,
+    List<Character> chars,
+    List<CharacterRelation> rels,
+  ) async {
+    if (chars.length < 2) {
+      showZmSnackBar(context, '至少需要 2 名角色才能补全关系', isError: true);
+      return;
+    }
+    final provider = ref.read(defaultProviderProvider);
+    if (provider == null) {
+      showZmSnackBar(context, '请先在「设置」配置模型提供商', isError: true);
+      return;
+    }
+    final taskKey = 'relations:$novelId';
+    if (ref.read(aiTaskCenterProvider).any((t) => t.key == taskKey && t.isRunning)) {
+      return;
+    }
+
+    final repo = ref.read(novelRepositoryProvider);
+    final db = ref.read(appDatabaseProvider);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+
+    final bundle = await repo.loadBundle(novelId);
+    if (bundle == null) return;
+
+    final charNameById = {for (final c in bundle.characters) c.id: c.name};
+    final charLines = [
+      for (final c in bundle.characters)
+        '- ${c.name}'
+            '${(c.role ?? '').trim().isNotEmpty ? '（${c.role!.trim()}）' : ''}'
+            '${(c.personality ?? '').trim().isNotEmpty ? '｜性格：${c.personality!.trim()}' : ''}'
+            '${(c.currentGoal ?? '').trim().isNotEmpty ? '｜目标：${c.currentGoal!.trim()}' : ''}',
+    ];
+    final volLines = [
+      for (final v in bundle.volumes)
+        if ((v.volume.outline ?? '').trim().isNotEmpty)
+          '◇ ${v.volume.name}：${v.volume.outline!.trim()}',
+    ];
+    final existingRelLines = [
+      for (final r in rels)
+        if (charNameById[r.sourceCharacterId] != null &&
+            charNameById[r.targetCharacterId] != null)
+          '- ${charNameById[r.sourceCharacterId]} ↔ ${charNameById[r.targetCharacterId]}［${r.relationType}·${r.line}］：${r.label}',
+    ];
+
+    final prompt = '''你是小说人物关系图谱策划。请结合以下作品信息、人物卡与卷纲，为尚未连边的角色补全合理、能支撑剧情戏剧张力的人物关系。
+只输出严格 JSON 数组（不要解释或其他文字）：
+[{"source": "角色A名", "target": "角色B名", "relation_type": "亲友|盟友|爱恋|敌对|从属|竞争|未知", "label": "简短标签（2-8字）", "description": "关系由来与张力（≤50字）", "strength": 4, "line": "明线|暗线"}]
+
+铁律：
+1. source 和 target 必须严格使用【角色列表】中的角色姓名，禁止自环；
+2. 跳过【已存在的关系】中已经建立的连边，尽量消除孤立角色（让每名主要与常驻角色都有至少一条连边）；
+3. 尚未在剧情表面揭露但背景上已成立的关系，line 填「暗线」；共输出 4-14 条即可。
+
+【书名】${bundle.novel.title}
+【梗概】${bundle.novel.synopsis}
+【角色列表】
+${charLines.join('\n')}
+${volLines.isEmpty ? '' : '\n【卷纲参考】\n${volLines.join('\n')}'}
+${existingRelLines.isEmpty ? '' : '\n【已存在的关系（勿重复）】\n${existingRelLines.join('\n')}'}''';
+
+    final msgs = [
+      const LLMMessage(
+        role: LLMRole.system,
+        content: '你是严谨的小说策划助手，只输出严格 JSON 数组。',
+      ),
+      LLMMessage(role: LLMRole.user, content: prompt),
+    ];
+
+    taskCenter.startTask(
+      key: taskKey,
+      title: '补全人物关系《${bundle.novel.title}》',
+      detail: 'AI 推演角色连边与暗线关系中…',
+      novelId: novelId,
+      targetSection: 2,
+      runner: (handle) async {
+        final client = await createClientForProvider(provider, vault);
+        final buf = StringBuffer();
+        UsageReport? turnUsage;
+        await for (final ev in client.streamChat(
+          msgs,
+          config: GenerationConfig(
+            temperature: provider.temperature,
+            maxTokens: provider.maxTokens,
+          ),
+          cancelToken: handle.cancelToken,
+        )) {
+          switch (ev) {
+            case StreamRetryReset():
+              buf.clear();
+              turnUsage = null;
+              handle.update(
+                detail: '补全人物关系（波动重试 ${ev.attempt}/${ev.maxRetries}）…',
+              );
+            case ContentDelta(:final text):
+              buf.write(text);
+            case UsageReport():
+              turnUsage = ev;
+            case ReasoningDelta():
+              break;
+          }
+        }
+        if (turnUsage != null) {
+          unawaited(
+            ledger.recordUsage(
+              usage: turnUsage,
+              category: UsageCategory.assistant,
+              provider: provider,
+              novelId: novelId,
+            ),
+          );
+        }
+        if (handle.isCancelled) return;
+
+        final decoded = LLMJSONParser.decodeAny(buf.toString());
+        final rawList = decoded is List
+            ? decoded
+            : (decoded is Map && decoded['relations'] is List
+                  ? decoded['relations'] as List
+                  : const []);
+        if (rawList.isEmpty) {
+          if (context.mounted) {
+            showZmSnackBar(context, '未解析出有效人物关系，请重试', isError: true);
+          }
+          return;
+        }
+
+        final charIdByNorm = <String, String>{};
+        for (final c in await db.getCharacters(novelId)) {
+          final norm = CreationSessionEngine.stripNameDecoration(c.name);
+          if (norm.isNotEmpty) charIdByNorm[norm] = c.id;
+          for (final alias in decodeStringList(c.aliasesJson)) {
+            final aliasNorm = CreationSessionEngine.stripNameDecoration(alias);
+            if (aliasNorm.isNotEmpty && !charIdByNorm.containsKey(aliasNorm)) {
+              charIdByNorm[aliasNorm] = c.id;
+            }
+          }
+        }
+        final seenPairs = <String>{
+          for (final r in await db.getCharacterRelations(novelId))
+            '${r.sourceCharacterId}::${r.targetCharacterId}::${r.line}',
+        };
+
+        const uuid = Uuid();
+        final now = DateTime.now();
+        var added = 0;
+        for (final item in rawList) {
+          final rel = BlueprintRelation.fromJson(item);
+          final srcId =
+              charIdByNorm[CreationSessionEngine.stripNameDecoration(
+                rel.source ?? '',
+              )];
+          final tgtId =
+              charIdByNorm[CreationSessionEngine.stripNameDecoration(
+                rel.target ?? '',
+              )];
+          if (srcId == null || tgtId == null || srcId == tgtId) continue;
+          final line = rel.line == '暗线' ? '暗线' : '明线';
+          final fKey = '$srcId::$tgtId::$line';
+          final rKey = '$tgtId::$srcId::$line';
+          if (seenPairs.contains(fKey) || seenPairs.contains(rKey)) continue;
+          seenPairs.add(fKey);
+
+          final type = normalizeRelationType(rel.relationType);
+          final label = (rel.label ?? '').trim().isNotEmpty
+              ? rel.label!.trim()
+              : type;
+          await db.upsertCharacterRelation(
+            CharacterRelationsCompanion.insert(
+              id: uuid.v4(),
+              novelId: novelId,
+              sourceCharacterId: srcId,
+              targetCharacterId: tgtId,
+              relationType: Value(type),
+              label: label,
+              description: Value((rel.description ?? '').trim()),
+              strength: Value(rel.strength.clamp(1, 5)),
+              line: Value(line),
+              evolutionJson: const Value('[]'),
+              updatedAt: now,
+            ),
+          );
+          added++;
+        }
+        if (added > 0) await repo.touchNovel(novelId);
+        if (context.mounted) {
+          showZmSnackBar(
+            context,
+            added > 0 ? '已智能补全 $added 条人物关系' : '未发现需要新增的人物关系',
+          );
+        }
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final db = ref.watch(appDatabaseProvider);
+    final tasks = ref.watch(aiTaskCenterProvider);
+    final aiGenerating = tasks
+        .where((t) => t.key == 'relations:$novelId' && t.isRunning)
+        .isNotEmpty;
     return StreamBuilder<List<Character>>(
       stream: db.watchCharacters(novelId),
       builder: (context, charSnap) {
@@ -1378,6 +1589,9 @@ class _RelationGraphPane extends ConsumerWidget {
               nodes: nodes,
               edges: edges,
               onAddRelation: () => _editRelation(context, ref, chars),
+              onAiGenerateRelations: () =>
+                  _aiGenerateRelations(context, ref, chars, rels),
+              aiGeneratingRelations: aiGenerating,
               onEditRelation: (edge) =>
                   _editRelation(context, ref, chars, relById[edge.id]),
               onDeleteRelation: (edge) async {

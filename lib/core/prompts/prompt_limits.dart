@@ -55,6 +55,10 @@ abstract final class PromptID {
   static const String styleEval = 'prompt.style.eval.system';
   static const String directorCinematic = 'prompt.director.cinematic';
   static const String directorPureSensory = 'prompt.director.sensory';
+  static const String directorGroundedRealism = 'prompt.director.realism';
+  static const String directorWebNovel = 'prompt.director.webnovel';
+  static const String directorDeepSeekAntiAi =
+      'prompt.director.deepseek_anti_ai';
   static const String directorR18Gentle = 'prompt.director.r18.gentle';
   static const String directorR18Soothing = 'prompt.director.r18.soothing';
   static const String directorR18Intense = 'prompt.director.r18.intense';

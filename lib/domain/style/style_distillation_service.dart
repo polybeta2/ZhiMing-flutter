@@ -152,7 +152,11 @@ class StyleDistillationService {
           cancelToken: cancelToken,
         )) {
           yield StyleDistillStreamDelta(ev);
-          if (ev is ContentDelta) buf.write(ev.text);
+          if (ev is StreamRetryReset) {
+            buf.clear();
+          } else if (ev is ContentDelta) {
+            buf.write(ev.text);
+          }
         }
         analysisRaw = buf.toString();
         final decoded = LLMJSONParser.decodeAny(analysisRaw);
@@ -223,7 +227,11 @@ class StyleDistillationService {
       cancelToken: cancelToken,
     )) {
       yield StyleDistillStreamDelta(ev);
-      if (ev is ContentDelta) cardBuf.write(ev.text);
+      if (ev is StreamRetryReset) {
+        cardBuf.clear();
+      } else if (ev is ContentDelta) {
+        cardBuf.write(ev.text);
+      }
     }
     final cardDecoded = LLMJSONParser.decodeAny(cardBuf.toString());
     if (cardDecoded is! Map<String, dynamic>) {
@@ -284,7 +292,11 @@ class StyleDistillationService {
         cancelToken: cancelToken,
       )) {
         yield StyleDistillStreamDelta(ev);
-        if (ev is ContentDelta) fixBuf.write(ev.text);
+        if (ev is StreamRetryReset) {
+          fixBuf.clear();
+        } else if (ev is ContentDelta) {
+          fixBuf.write(ev.text);
+        }
       }
       final fixed = LLMJSONParser.decodeList<Map<String, dynamic>>(
         fixBuf.toString(),
@@ -472,7 +484,11 @@ class StyleEvaluator {
       cancelToken: cancelToken,
     )) {
       onEvent?.call(ev);
-      if (ev is ContentDelta) raw.write(ev.text);
+      if (ev is StreamRetryReset) {
+        raw.clear();
+      } else if (ev is ContentDelta) {
+        raw.write(ev.text);
+      }
     }
 
     final parsed = LLMJSONParser.decodeObject(
@@ -532,7 +548,11 @@ class StyleEvaluator {
       cancelToken: cancelToken,
     )) {
       onEvent?.call(ev);
-      if (ev is ContentDelta) out.write(ev.text);
+      if (ev is StreamRetryReset) {
+        out.clear();
+      } else if (ev is ContentDelta) {
+        out.write(ev.text);
+      }
     }
     return out.toString().trim();
   }

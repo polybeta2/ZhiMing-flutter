@@ -485,5 +485,94 @@ void main() {
       expect((await db.getChapter(ch.id))!.title, '雾港来信');
       expect(updated.allChaptersInOrder.single.sceneCards.single.hook, '署名');
     });
+
+    test('persists blueprint relations and volume/chapter new_relations into CharacterRelations table', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      addTearDown(db.close);
+      final repo = NovelRepository(db);
+      final novelId = await repo.createCreationNovel(
+        title: '关系网测试',
+        brief: '惊悚副本双女主互动',
+      );
+
+      final engine = CreationSessionEngine(
+        CreationSessionState(brief: '惊悚副本双女主互动'),
+      );
+      engine.settle(
+        kind: CreationStreamKind.foundation,
+        raw: '''{
+          "title_suggestion": "刷满千次S级副本后",
+          "theme": "惊悚日常",
+          "synopsis": "男主卡bug满级后解封龙娘并与吸血鬼萝莉同行。",
+          "perspective": "第三人称",
+          "style_guide": "轻松自然",
+          "characters": [
+            {"name": "林安", "role": "主角"},
+            {"name": "渊璃", "role": "女主"},
+            {"name": "绛夜", "role": "女二"}
+          ],
+          "relations": [
+            {"source": "林安", "target": "渊璃", "relation_type": "盟友", "label": "平等契约", "description": "解封后签约", "strength": 5, "line": "明线"},
+            {"source": "林安", "target": "林安", "relation_type": "未知", "label": "自环应跳过"},
+            {"source": "林安", "target": "不存在的角色", "relation_type": "敌对", "label": "未知人物应跳过"}
+          ],
+          "volumes": [
+            {
+              "name": "第一卷：雾海",
+              "chapters": [{"title": "第一章"}, {"title": "第二章"}]
+            }
+          ]
+        }''',
+      );
+
+      engine.settle(
+        kind: CreationStreamKind.volumeBatch,
+        expectedTargets: const ['第一卷：雾海'],
+        raw: '''[{
+          "name": "第一卷：雾海",
+          "outline": "寻找分裂体绛夜并破除误会。",
+          "new_characters": [{"name": "周正", "role": "常驻配角"}],
+          "new_relations": [
+            {"source": "渊璃", "target": "绛夜", "relation_type": "亲友", "label": "同源姐妹", "line": "暗线", "strength": 5}
+          ]
+        }]''',
+      );
+
+      engine.settle(
+        kind: CreationStreamKind.chapterBatch,
+        expectedTargets: const ['第一章', '第二章'],
+        raw: '''[
+          {
+            "title": "第一章",
+            "detailed_outline": "林安切磋压制绛夜。",
+            "new_relations": [
+              {"source": "林安", "target": "绛夜", "relation_type": "合作互助", "label": "同队伙伴", "line": "明线", "strength": 4}
+            ]
+          },
+          {
+            "title": "第二章",
+            "detailed_outline": "周正提供副本情报。",
+            "new_relations": [
+              {"source": "林安", "target": "周正", "relation_type": "盟友", "label": "线人", "line": "明线", "strength": 3}
+            ]
+          }
+        ]''',
+      );
+
+      await CreationSessionEngine.persistBlueprintToDb(
+        db: db,
+        novelId: novelId,
+        blueprint: engine.state.blueprint!,
+      );
+
+      final rels = await db.getCharacterRelations(novelId);
+      expect(rels.length, 4);
+      final labels = rels.map((r) => r.label).toSet();
+      expect(labels, containsAll(['平等契约', '同源姐妹', '同队伙伴', '线人']));
+      final twinRel = rels.firstWhere((r) => r.label == '同源姐妹');
+      expect(twinRel.line, '暗线');
+      final allyRel = rels.firstWhere((r) => r.label == '同队伙伴');
+      expect(allyRel.relationType, '盟友');
+    });
   });
 }

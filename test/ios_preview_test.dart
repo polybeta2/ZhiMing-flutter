@@ -187,10 +187,10 @@ void main() {
         expect(find.text('375×667 pt · TargetPlatform.iOS'), findsOneWidget);
         await maybeSaveShot(tester, boundaryKey, 'iphone_se_library.png');
 
-        // 切换底部导航到「设置」，验证关于卡片定制图标并打开「后台保活（iOS）」弹窗
+        // 切换底部导航到「设置」，验证关于卡片定制图标并打开「自动后台保活（全 API 调用）」弹窗
         await tester.tap(find.text('设置').last);
         await flushAsyncAndPump(tester);
-        expect(find.text('后台保活（iOS）'), findsOneWidget);
+        expect(find.text('自动后台保活（全 API 调用）'), findsOneWidget);
 
         await tester.scrollUntilVisible(
           find.text('织命 ZhiMing'),
@@ -200,13 +200,13 @@ void main() {
         expect(find.text('织命 ZhiMing'), findsOneWidget);
 
         await tester.scrollUntilVisible(
-          find.text('后台保活（iOS）'),
+          find.text('自动后台保活（全 API 调用）'),
           -200,
           scrollable: find.byType(Scrollable).last,
         );
-        await tester.ensureVisible(find.text('后台保活（iOS）'));
+        await tester.ensureVisible(find.text('自动后台保活（全 API 调用）'));
         await flushAsyncAndPump(tester);
-        await tester.tap(find.text('后台保活（iOS）'));
+        await tester.tap(find.text('自动后台保活（全 API 调用）'));
         await flushAsyncAndPump(tester);
         expect(
           find.descendant(

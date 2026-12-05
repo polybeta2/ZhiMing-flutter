@@ -7,7 +7,6 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/database/novel_repository.dart';
@@ -19,6 +18,7 @@ import '../../core/prompts/prompt_library.dart';
 import '../../core/prompts/prompt_limits.dart';
 import '../../core/prompts/prompt_templates.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/utils/prompt_guard.dart';
@@ -220,27 +220,13 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   void dispose() {
     _debounce?.cancel();
     unawaited(_flushSaveOnDispose());
-    _disposeCandidates();
-    _summaryCancel?.cancel();
+    // 保留运行中草稿与建档摘要任务于全局 AiTaskCenter，离开章节或退回主界面后仍可继续完成并保存
     _summaryProgress.dispose();
     _textCtrl.removeListener(_onTextOrSelectionChanged);
     _textCtrl.dispose();
     _searchCtrl.dispose();
     _replaceCtrl.dispose();
-    unawaited(_disableWakelockSafely());
     super.dispose();
-  }
-
-  Future<void> _enableWakelockSafely() async {
-    try {
-      await WakelockPlus.enable();
-    } catch (_) {}
-  }
-
-  Future<void> _disableWakelockSafely() async {
-    try {
-      await WakelockPlus.disable();
-    } catch (_) {}
   }
 
   Future<void> _loadChapter(String chapterId) async {
@@ -534,7 +520,6 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   void _resetDraft() {
     _draftRunGeneration++;
     _disposeCandidates();
-    unawaited(_disableWakelockSafely());
     setState(() {
       _truncatedSections = const [];
       _lastContinue = null;
@@ -1080,7 +1065,6 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       _candidates.addAll(created);
       _activeCandidateIdx = 0;
     });
-    await _enableWakelockSafely();
 
     final kvWarmed = Completer<void>();
     var firstFailedBeforeDelta = false;
@@ -1136,9 +1120,6 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       }
       await firstFuture;
     } finally {
-      if (!_streaming) {
-        await _disableWakelockSafely();
-      }
     }
   }
 
@@ -1168,7 +1149,6 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
       _candidates.add(candidate);
       _activeCandidateIdx = nextIdx;
     });
-    await _enableWakelockSafely();
     await _streamCandidate(
       candidate,
       provider: provider,
@@ -1192,83 +1172,160 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     var lastFlush = DateTime.fromMillisecondsSinceEpoch(0);
     var sawDelta = false;
 
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: effort,
-      );
-      await for (final ev in client.streamChat(
-        messages,
-        config: GenerationConfig(
-          temperature: candidate.temperature,
-          maxTokens: provider.maxTokens,
-          enablePromptCacheControl: true,
-        ),
-        cancelToken: candidate.cancelToken,
-      )) {
-        if (!mounted || runGen != _draftRunGeneration) break;
-        candidate.progress.handle(ev);
-        if (ev is ReasoningDelta || ev is ContentDelta) {
-          if (!sawDelta) {
-            sawDelta = true;
-            onKvWarmed?.call();
-          }
-        }
-        if (ev is ContentDelta) {
-          buf.write(ev.text);
-          final now = DateTime.now();
-          if (now.difference(lastFlush).inMilliseconds >= 100) {
-            lastFlush = now;
-            candidate.text = buf.toString();
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final db = ref.read(appDatabaseProvider);
+    final branchStore = ref.read(draftBranchStoreProvider);
+    final repo = _repo;
+    final novelId = widget.novelId;
+    final chapterId = _chapter?.id ?? widget.chapterId;
+    final chapterTitle = _chapter?.title ?? '当前章节';
+    final isRewrite = _lastRewrite != null;
+    final isNewChapter = _lastContinue?.isNewChapter == true;
+    final rewriteMode = _lastRewrite?.mode;
+    final rewriteSel = _lastRewrite?.selection;
+    final doneCompleter = Completer<void>();
+
+    taskCenter.startTask(
+      key: 'editor_draft:$chapterId:${candidate.id}',
+      title:
+          '${isRewrite ? (rewriteMode ?? '精修') : (isNewChapter ? '撰写' : '续写')}《$chapterTitle》· ${candidate.label}',
+      detail: '正在生成正文…',
+      novelId: novelId,
+      targetSection: 0,
+      targetChapterId: chapterId,
+      externalCancelToken: candidate.cancelToken,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          await for (final ev in client.streamChat(
+            messages,
+            config: GenerationConfig(
+              temperature: candidate.temperature,
+              maxTokens: provider.maxTokens,
+              enablePromptCacheControl: true,
+            ),
+            cancelToken: handle.cancelToken,
+          )) {
             if (mounted && runGen == _draftRunGeneration) {
-              setState(() {});
+              candidate.progress.handle(ev);
+            }
+            if (ev is StreamRetryReset) {
+              buf.clear();
+              sawDelta = false;
+              handle.update(
+                detail: '波动自动重试（${ev.attempt}/${ev.maxRetries}）…',
+              );
+              if (mounted && runGen == _draftRunGeneration) {
+                candidate.text = '';
+                setState(() {});
+              }
+              continue;
+            }
+            if (ev is ReasoningDelta || ev is ContentDelta) {
+              if (!sawDelta) {
+                sawDelta = true;
+                onKvWarmed?.call();
+              }
+            }
+            if (ev is ContentDelta) {
+              buf.write(ev.text);
+              handle.update(detail: '已生成 ${buf.length} 字');
+              final now = DateTime.now();
+              if (now.difference(lastFlush).inMilliseconds >= 100) {
+                lastFlush = now;
+                if (mounted && runGen == _draftRunGeneration) {
+                  candidate.text = buf.toString();
+                  setState(() {});
+                }
+              }
             }
           }
-        }
-      }
-      if (mounted && runGen == _draftRunGeneration) {
-        candidate.text = buf.toString();
-        setState(() {});
-      }
-    } catch (e) {
-      if (!sawDelta) onFailedBeforeDelta?.call();
-      if (mounted && runGen == _draftRunGeneration) {
-        candidate.error = '$e';
-        setState(() {});
-      }
-    } finally {
-      final usage = candidate.progress.lastCompletedUsage;
-      candidate.usage = usage;
-      candidate.progress.finish();
-      candidate.streaming = false;
-      candidate.waitingWarmup = false;
-      onKvWarmed?.call();
+          final finalText = buf.toString();
+          if (mounted && runGen == _draftRunGeneration) {
+            candidate.text = finalText;
+            setState(() {});
+          } else if (finalText.trim().isNotEmpty && !handle.isCancelled) {
+            final modeTitle = isRewrite
+                ? (rewriteMode ?? '精修')
+                : (isNewChapter ? '撰写' : '续写');
+            final sourceMode = isRewrite
+                ? 'rewrite'
+                : (isNewChapter ? 'write' : 'continue');
+            try {
+              await branchStore.addBranches(chapterId, [
+                ArchivedDraftBranch(
+                  id: '${DateTime.now().microsecondsSinceEpoch}-${candidate.index}',
+                  chapterId: chapterId,
+                  label: '${candidate.label} · $modeTitle（后台完成）',
+                  content: finalText.trim(),
+                  sourceMode: sourceMode,
+                  rewriteMode: rewriteMode,
+                  selection: rewriteSel,
+                  modelName: candidate.modelName,
+                  temperature: candidate.temperature,
+                  effortLabel: candidate.effort?.label,
+                  createdAt: DateTime.now(),
+                ),
+              ]);
+              if (!isRewrite && candidate.index == 0) {
+                final latest = await db.getChapter(chapterId);
+                if (latest != null && latest.content.trim().isEmpty) {
+                  await repo.saveChapterContent(
+                    novelId: novelId,
+                    chapterId: chapterId,
+                    content: finalText.trim(),
+                  );
+                }
+              }
+            } catch (_) {}
+          }
+        } catch (e) {
+          if (!sawDelta) onFailedBeforeDelta?.call();
+          if (mounted && runGen == _draftRunGeneration) {
+            candidate.error = '$e';
+            setState(() {});
+          }
+          rethrow;
+        } finally {
+          final usage = candidate.progress.lastCompletedUsage;
+          candidate.usage = usage;
+          if (mounted) {
+            candidate.progress.finish();
+          } else {
+            candidate.dispose();
+          }
+          candidate.streaming = false;
+          candidate.waitingWarmup = false;
+          onKvWarmed?.call();
 
-      if (usage != null) {
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
+          if (usage != null) {
+            unawaited(
+              ledger.recordUsage(
                 usage: usage,
-                category: _lastRewrite != null
-                    ? UsageCategory.rewrite
-                    : UsageCategory.writing,
+                category:
+                    isRewrite ? UsageCategory.rewrite : UsageCategory.writing,
                 provider: provider,
-                novelId: widget.novelId,
-                chapterId: _chapter?.id,
-                chapterTitle: _chapter?.title,
+                novelId: novelId,
+                chapterId: chapterId,
+                chapterTitle: chapterTitle,
                 effort: effort,
               ),
-        );
-      }
-      if (!_streaming) {
-        await _disableWakelockSafely();
-      }
-      if (mounted && runGen == _draftRunGeneration) {
-        setState(() {});
-      }
-    }
+            );
+          }
+          if (mounted && runGen == _draftRunGeneration) {
+            setState(() {});
+          }
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   ArchivedDraftBranch _toArchivedBranch(DraftCandidate candidate) {
@@ -1544,106 +1601,146 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
     }
 
     setState(() => _summarizing = true);
-    _summaryCancel = CancelToken();
+    final cancel = CancelToken();
+    _summaryCancel = cancel;
     _summaryProgress.begin();
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _sessionEffort,
-      );
-      final raw = StringBuffer();
-      await for (final ev in client.streamChat(
-        msgs,
-        config: GenerationConfig(
-          temperature: 0.2,
-          maxTokens: math.max(provider.maxTokens, 12288),
-          jsonMode: true,
-          reasoningEffort: _sessionEffort ?? ReasoningEffort.none,
-          enablePromptCacheControl: true,
-        ),
-        cancelToken: _summaryCancel,
-      )) {
-        _summaryProgress.handle(ev);
-        if (ev is ContentDelta) raw.write(ev.text);
-      }
-      final extraction = ChapterLedgerExtraction.tryParse(raw.toString());
-      if (extraction == null) {
-        if (mounted) {
-          showZmSnackBar(context, '摘要 JSON 解析失败，请重试或手动编辑', isError: true);
-        }
-        return;
-      }
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final vault = ref.read(apiKeyVaultProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final chapterSnapshot = _chapter!;
+    final novelId = widget.novelId;
+    final effortSnapshot = _sessionEffort;
+    final doneCompleter = Completer<void>();
 
-      if (!mounted) return;
-      if (extraction.hasWriteBackCandidates) {
-        final decision = await showDialog<_LedgerConfirmDecision>(
-          context: context,
-          builder: (_) => _LedgerConfirmDialog(
-            chapterTitle: _chapter!.title,
-            extraction: extraction,
-          ),
-        );
-        if (decision == null || !mounted) return;
-        final report = await ChapterLedgerApplier.applyToDb(
-          db: db,
-          repo: repo,
-          novelId: widget.novelId,
-          chapter: _chapter!,
-          chapterOrder: chapterOrder,
-          extraction: extraction,
-          selectedDeltaIndices: decision.deltaIndices,
-          selectedNewCharacterIndices: decision.newCharacterIndices,
-          selectedNewWorldIndices: decision.newWorldIndices,
-          selectedNewForeshadowIndices: decision.newForeshadowIndices,
-          selectedResolvedForeshadowIndices: decision.resolvedForeshadowIndices,
-          selectedRelationDeltaIndices: decision.relationDeltaIndices,
-          selectedTimelineEventIndices: decision.timelineEventIndices,
-        );
-        if (mounted) {
-          showZmSnackBar(
-            context,
-            '建档完成（${extraction.summaryResult.keyFacts.length} 条事实 · ${report.formatSummary()}）',
+    taskCenter.startTask(
+      key: 'editor_summary:${chapterSnapshot.id}',
+      title: '章节摘要建档《${chapterSnapshot.title}》',
+      detail: '正在提取摘要与角色动态…',
+      novelId: novelId,
+      targetSection: 0,
+      targetChapterId: chapterSnapshot.id,
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        UsageReport? capturedUsage;
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effortSnapshot,
           );
-        }
-      } else {
-        await ChapterLedgerApplier.applyToDb(
-          db: db,
-          repo: repo,
-          novelId: widget.novelId,
-          chapter: _chapter!,
-          chapterOrder: chapterOrder,
-          extraction: extraction,
-        );
-        if (mounted) {
-          showZmSnackBar(
-            context,
-            '建档完成（${extraction.summaryResult.keyFacts.length} 条关键事实）',
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) showZmSnackBar(context, '建档失败：$e', isError: true);
-    } finally {
-      final usage = _summaryProgress.lastCompletedUsage;
-      _summaryProgress.finish();
-      if (usage != null) {
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
+          final raw = StringBuffer();
+          await for (final ev in client.streamChat(
+            msgs,
+            config: GenerationConfig(
+              temperature: 0.2,
+              maxTokens: math.max(provider.maxTokens, 12288),
+              jsonMode: true,
+              reasoningEffort: effortSnapshot ?? ReasoningEffort.none,
+              enablePromptCacheControl: true,
+            ),
+            cancelToken: handle.cancelToken,
+          )) {
+            if (mounted) _summaryProgress.handle(ev);
+            if (ev is StreamRetryReset) {
+              raw.clear();
+              capturedUsage = null;
+            } else if (ev is ContentDelta) {
+              raw.write(ev.text);
+            } else if (ev is UsageReport) {
+              capturedUsage = ev;
+            }
+          }
+          final extraction = ChapterLedgerExtraction.tryParse(raw.toString());
+          if (extraction == null) {
+            if (mounted) {
+              showZmSnackBar(context, '摘要 JSON 解析失败，请重试或手动编辑', isError: true);
+            }
+            return;
+          }
+
+          if (!mounted) {
+            await ChapterLedgerApplier.applyToDb(
+              db: db,
+              repo: repo,
+              novelId: novelId,
+              chapter: chapterSnapshot,
+              chapterOrder: chapterOrder,
+              extraction: extraction,
+            );
+            return;
+          }
+          if (extraction.hasWriteBackCandidates) {
+            final decision = await showDialog<_LedgerConfirmDecision>(
+              context: context,
+              builder: (_) => _LedgerConfirmDialog(
+                chapterTitle: chapterSnapshot.title,
+                extraction: extraction,
+              ),
+            );
+            if (decision == null || !mounted) return;
+            final report = await ChapterLedgerApplier.applyToDb(
+              db: db,
+              repo: repo,
+              novelId: novelId,
+              chapter: chapterSnapshot,
+              chapterOrder: chapterOrder,
+              extraction: extraction,
+              selectedDeltaIndices: decision.deltaIndices,
+              selectedNewCharacterIndices: decision.newCharacterIndices,
+              selectedNewWorldIndices: decision.newWorldIndices,
+              selectedNewForeshadowIndices: decision.newForeshadowIndices,
+              selectedResolvedForeshadowIndices:
+                  decision.resolvedForeshadowIndices,
+              selectedRelationDeltaIndices: decision.relationDeltaIndices,
+              selectedTimelineEventIndices: decision.timelineEventIndices,
+            );
+            if (mounted) {
+              showZmSnackBar(
+                context,
+                '建档完成（${extraction.summaryResult.keyFacts.length} 条事实 · ${report.formatSummary()}）',
+              );
+            }
+          } else {
+            await ChapterLedgerApplier.applyToDb(
+              db: db,
+              repo: repo,
+              novelId: novelId,
+              chapter: chapterSnapshot,
+              chapterOrder: chapterOrder,
+              extraction: extraction,
+            );
+            if (mounted) {
+              showZmSnackBar(
+                context,
+                '建档完成（${extraction.summaryResult.keyFacts.length} 条关键事实）',
+              );
+            }
+          }
+        } catch (e) {
+          if (mounted) showZmSnackBar(context, '建档失败：$e', isError: true);
+          rethrow;
+        } finally {
+          final usage = mounted ? _summaryProgress.lastCompletedUsage : capturedUsage;
+          if (mounted) _summaryProgress.finish();
+          if (usage != null) {
+            unawaited(
+              ledger.recordUsage(
                 usage: usage,
                 category: UsageCategory.summary,
                 provider: provider,
-                novelId: widget.novelId,
-                chapterId: _chapter?.id,
-                chapterTitle: _chapter?.title,
-                effort: _sessionEffort ?? ReasoningEffort.none,
+                novelId: novelId,
+                chapterId: chapterSnapshot.id,
+                chapterTitle: chapterSnapshot.title,
+                effort: effortSnapshot ?? ReasoningEffort.none,
               ),
-        );
-      }
-      if (mounted) setState(() => _summarizing = false);
-    }
+            );
+          }
+          if (mounted) setState(() => _summarizing = false);
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   // ---- 5 维事实审稿 ----

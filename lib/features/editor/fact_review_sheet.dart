@@ -11,6 +11,7 @@ import '../../core/llm/stream_progress.dart';
 import '../../core/llm/token_usage_ledger.dart';
 import '../../core/prompts/prompt_library.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/widgets/diff_preview_dialog.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -88,43 +89,62 @@ class _FactReviewSheetState extends ConsumerState<FactReviewSheet> {
       _selectedIssueIndices.clear();
     });
     _progress.begin();
-    try {
-      final client = await createClientForProvider(
-        widget.provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _effort,
-      );
-      final service = FactReviewService(
-        client: client,
-        library: ref.read(promptLibraryProvider),
-        providerExtra: widget.provider.systemPromptExtra,
-      );
-      final res = await service.review(
-        truthArchive: widget.truthArchive,
-        chapterTitle: widget.chapterTitle,
-        draftContent: widget.draft,
-        maxTokens: widget.provider.maxTokens,
-        onEvent: _progress.handle,
-        cancelToken: _cancel,
-      );
-      if (mounted) {
-        setState(() {
-          _result = res;
-          _selectedIssueIndices
-            ..clear()
-            ..addAll(List.generate(res.issues.length, (i) => i));
-        });
-      }
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      final usage = _progress.lastCompletedUsage;
-      _progress.finish();
-      if (usage != null) {
-        unawaited(
-          ref
-              .read(tokenUsageLedgerProvider.notifier)
-              .recordUsage(
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final vault = ref.read(apiKeyVaultProvider);
+    final lib = ref.read(promptLibraryProvider);
+    final doneCompleter = Completer<void>();
+
+    taskCenter.startTask(
+      key: 'fact_review:${widget.chapterId ?? widget.chapterTitle}',
+      title: '事实审稿《${widget.chapterTitle}》',
+      detail: '正在核查 5 维一致性…',
+      novelId: widget.novelId,
+      targetSection: 0,
+      targetChapterId: widget.chapterId,
+      externalCancelToken: _cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            widget.provider,
+            vault,
+            defaultReasoningEffort: _effort,
+          );
+          final service = FactReviewService(
+            client: client,
+            library: lib,
+            providerExtra: widget.provider.systemPromptExtra,
+          );
+          final res = await service.review(
+            truthArchive: widget.truthArchive,
+            chapterTitle: widget.chapterTitle,
+            draftContent: widget.draft,
+            maxTokens: widget.provider.maxTokens,
+            onEvent: (ev) {
+              if (mounted) _progress.handle(ev);
+              if (ev is ContentDelta) {
+                handle.update(detail: '正在输出审稿报告…');
+              }
+            },
+            cancelToken: handle.cancelToken,
+          );
+          if (mounted) {
+            setState(() {
+              _result = res;
+              _selectedIssueIndices
+                ..clear()
+                ..addAll(List.generate(res.issues.length, (i) => i));
+            });
+          }
+        } catch (e) {
+          if (mounted) setState(() => _error = '$e');
+          rethrow;
+        } finally {
+          final usage = _progress.lastCompletedUsage;
+          _progress.finish();
+          if (usage != null) {
+            unawaited(
+              ledger.recordUsage(
                 usage: usage,
                 category: UsageCategory.factReview,
                 provider: widget.provider,
@@ -133,10 +153,14 @@ class _FactReviewSheetState extends ConsumerState<FactReviewSheet> {
                 chapterTitle: widget.chapterTitle,
                 effort: _effort,
               ),
-        );
-      }
-      if (mounted) setState(() => _running = false);
-    }
+            );
+          }
+          if (mounted) setState(() => _running = false);
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   Future<void> _applySelectedFixes() async {

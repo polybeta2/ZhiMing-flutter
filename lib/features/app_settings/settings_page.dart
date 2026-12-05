@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/llm/provider_client_factory.dart';
 import '../../core/llm/token_usage_ledger.dart';
+import '../../core/network/system_proxy_resolver.dart';
 import '../../core/platform/background_keep_alive.dart';
 import '../../core/prompts/prompt_defaults.dart';
 import '../../core/theme/app_theme.dart';
@@ -55,7 +56,7 @@ class SettingsPage extends ConsumerWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '用于 iOS 设备在锁屏或切换其他应用期间继续完成原作扫描、自动撰写与文风蒸馏（桌面端无需额外保活）。',
+                        '所有 AI 生成、立项大纲、审稿、精扫、文风提取与朱雀检测期间都会自动开启屏幕常亮及后台保活，全部任务结束后自动停止。',
                         style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
                           color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                         ),
@@ -436,6 +437,8 @@ class SettingsPage extends ConsumerWidget {
         fastProvider != null;
     final appearance = ref.watch(appearanceProvider);
     final keepAliveMode = ref.watch(backgroundKeepAliveProvider);
+    final useSystemProxy = ref.watch(systemProxyEnabledProvider);
+    final proxySummary = SystemProxyResolver.instance.currentConfig.displaySummary;
     final cs = Theme.of(context).colorScheme;
 
     return Scaffold(
@@ -538,21 +541,49 @@ class SettingsPage extends ConsumerWidget {
                 ),
               ),
               const SizedBox(height: AppTokens.s5),
-              _SectionTitle('后台运行与保活'),
+              _SectionTitle('网络与后台保活'),
               Card(
-                child: ListTile(
-                  leading: const ZmSettingsIcon(
-                    icon: Icons.bolt_rounded,
-                    tint: Colors.teal,
-                  ),
-                  title: const Text('后台保活（iOS）'),
-                  subtitle: Text(
-                    '当前方案：${keepAliveMode.label}（可选不保活 / 静音音频 / 持续位置获取）',
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => _openKeepAliveSheet(context, ref),
+                child: Column(
+                  children: [
+                    SwitchListTile(
+                      secondary: const ZmSettingsIcon(
+                        icon: Icons.vpn_lock_rounded,
+                        tint: Colors.blue,
+                      ),
+                      title: const Text('自动跟随系统代理（无需 TUN）'),
+                      subtitle: Text(
+                        useSystemProxy
+                            ? '当前系统代理：$proxySummary（作用于模型请求与朱雀检测）'
+                            : '已关闭（仅使用各模型提供商单独填写的代理地址）',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      value: useSystemProxy,
+                      onChanged: (v) async {
+                        await ref
+                            .read(systemProxyEnabledProvider.notifier)
+                            .setEnabled(v);
+                        if (context.mounted) {
+                          (context as Element).markNeedsBuild();
+                        }
+                      },
+                    ),
+                    const Divider(height: 1),
+                    ListTile(
+                      leading: const ZmSettingsIcon(
+                        icon: Icons.bolt_rounded,
+                        tint: Colors.teal,
+                      ),
+                      title: const Text('自动后台保活（全 API 调用）'),
+                      subtitle: Text(
+                        'iOS 策略：${keepAliveMode.label} · 任务期间自动启用，完成后自动停止',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => _openKeepAliveSheet(context, ref),
+                    ),
+                  ],
                 ),
               ),
               const SizedBox(height: AppTokens.s5),

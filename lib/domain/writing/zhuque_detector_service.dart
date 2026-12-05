@@ -6,6 +6,9 @@ import 'dart:math';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../core/network/system_proxy_resolver.dart';
+import '../../core/platform/background_keep_alive.dart';
+
 /// 腾讯朱雀文本 AI 检测模型与协议错误类型。
 enum ZhuqueErrorCode {
   textTooShort,
@@ -258,7 +261,7 @@ typedef ZhuqueWsConnector =
     Future<ZhuqueWsConnection> Function(Uri uri, Map<String, dynamic> headers);
 
 class _IoZhuqueWsConnection implements ZhuqueWsConnection {
-  _IoZhuqueWsConnection(this._socket) {
+  _IoZhuqueWsConnection(this._socket, {this._ownedClient}) {
     _socket.pingInterval = const Duration(seconds: 20);
     _sub = _socket.listen(
       (event) {
@@ -283,6 +286,7 @@ class _IoZhuqueWsConnection implements ZhuqueWsConnection {
   }
 
   final WebSocket _socket;
+  final HttpClient? _ownedClient;
   final _controller = StreamController<String>.broadcast();
   late final StreamSubscription<dynamic> _sub;
   bool _closed = false;
@@ -310,6 +314,9 @@ class _IoZhuqueWsConnection implements ZhuqueWsConnection {
     await _sub.cancel();
     try {
       await _socket.close();
+    } catch (_) {}
+    try {
+      _ownedClient?.close(force: true);
     } catch (_) {}
     if (!_controller.isClosed) {
       await _controller.close();
@@ -356,11 +363,22 @@ class ZhuqueDetectorService {
     Uri uri,
     Map<String, dynamic> headers,
   ) async {
-    final socket = await WebSocket.connect(
-      uri.toString(),
-      headers: headers,
-    ).timeout(const Duration(seconds: 15));
-    return _IoZhuqueWsConnection(socket);
+    await SystemProxyResolver.instance.refresh();
+    final client = HttpClient()
+      ..findProxy = SystemProxyResolver.instance.findProxyForUri;
+    try {
+      final socket = await WebSocket.connect(
+        uri.toString(),
+        headers: headers,
+        customClient: client,
+      ).timeout(const Duration(seconds: 15));
+      return _IoZhuqueWsConnection(socket, ownedClient: client);
+    } catch (_) {
+      try {
+        client.close(force: true);
+      } catch (_) {}
+      rethrow;
+    }
   }
 
   /// 与朱雀前端 `getTextLength` 完全一致的计数口径：
@@ -399,6 +417,7 @@ class ZhuqueDetectorService {
       ),
     );
 
+    await BackgroundKeepAliveService.instance.acquire();
     _WsJsonReader? reader;
     try {
       reader = await _connectAndHandshake(fp);
@@ -538,6 +557,7 @@ class ZhuqueDetectorService {
       throw _mapTransportError(e, timeoutMsg: '朱雀检测等待超时，请检查网络后重试');
     } finally {
       await reader?.dispose();
+      await BackgroundKeepAliveService.instance.release();
     }
   }
 
@@ -545,6 +565,7 @@ class ZhuqueDetectorService {
   ///
   /// 每次均新建无状态 WebSocket 连接进行握手读取 `availableUses`，并在读取后立即关闭。
   Future<int?> queryRemainingUses({required String fp}) async {
+    await BackgroundKeepAliveService.instance.acquire();
     _WsJsonReader? reader;
     try {
       reader = await _connectAndHandshake(fp);
@@ -558,6 +579,7 @@ class ZhuqueDetectorService {
       throw _mapTransportError(e, timeoutMsg: '查询朱雀剩余额度超时，请稍后重试');
     } finally {
       await reader?.dispose();
+      await BackgroundKeepAliveService.instance.release();
     }
   }
 

@@ -1681,6 +1681,9 @@ Schema:
             break;
           case ContentDelta(:final text):
             buf.write(text);
+          case StreamRetryReset():
+            buf.clear();
+            usage = null;
           case UsageReport():
             usage = ev;
         }

@@ -16,9 +16,9 @@ import '../../core/llm/llm_types.dart';
 import '../../core/llm/provider_client_factory.dart';
 import '../../core/llm/stream_progress.dart';
 import '../../core/llm/token_usage_ledger.dart';
-import '../../core/platform/background_keep_alive.dart';
 import '../../core/prompts/prompt_library.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/utils/text_encoding.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -469,7 +469,7 @@ class _StyleDistillSheetState extends ConsumerState<_StyleDistillSheet> {
 
   @override
   void dispose() {
-    _cancel?.cancel();
+    // 保留运行中蒸馏任务于全局 AiTaskCenter，仅销毁本地控制器
     _progress.dispose();
     _textCtrl.dispose();
     _noteCtrl.dispose();
@@ -528,79 +528,100 @@ class _StyleDistillSheetState extends ConsumerState<_StyleDistillSheet> {
       _error = null;
       _stageText = '准备中…';
     });
-    _cancel = CancelToken();
+    final cancel = CancelToken();
+    _cancel = cancel;
     _progress.begin();
-    await BackgroundKeepAliveService.instance.acquire();
 
-    try {
-      final client = await createClientForProvider(
-        provider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _effort,
-      );
-      final service = StyleDistillationService(
-        client: client,
-        library: ref.read(promptLibraryProvider),
-        providerExtra: provider.systemPromptExtra,
-        contextBudgetChars: provider.contextBudgetChars,
-      );
-      final db = ref.read(appDatabaseProvider);
+    final vault = ref.read(apiKeyVaultProvider);
+    final lib = ref.read(promptLibraryProvider);
+    final db = ref.read(appDatabaseProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final sourceNote = _noteCtrl.text.trim();
+    final cachedRaw = useCache ? _cachedRaw : null;
+    final augmentTarget = widget.augmentTarget;
+    final effort = _effort;
 
-      await for (final ev in service.distill(
-        sourceText: text,
-        sourceNote: _noteCtrl.text.trim(),
-        cachedAnalysisRaw: useCache ? _cachedRaw : null,
-        augmentTarget: widget.augmentTarget,
-        cancelToken: _cancel,
-      )) {
-        switch (ev) {
-          case StyleDistillStage(:final label):
-            if (mounted) setState(() => _stageText = label);
-          case StyleDistillStreamDelta(:final event):
-            _progress.handle(event);
-            if (event is UsageReport) {
-              unawaited(
-                ref
-                    .read(tokenUsageLedgerProvider.notifier)
-                    .recordUsage(
+    final taskCompleter = Completer<void>();
+    taskCenter.startTask(
+      key: 'style_distill:${augmentTarget?.id ?? 'new'}',
+      title: sourceNote.isEmpty ? '提取文风档案' : '提取文风《$sourceNote》',
+      detail: '准备样本分析…',
+      externalCancelToken: cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            provider,
+            vault,
+            defaultReasoningEffort: effort,
+          );
+          final service = StyleDistillationService(
+            client: client,
+            library: lib,
+            providerExtra: provider.systemPromptExtra,
+            contextBudgetChars: provider.contextBudgetChars,
+          );
+
+          await for (final ev in service.distill(
+            sourceText: text,
+            sourceNote: sourceNote,
+            cachedAnalysisRaw: cachedRaw,
+            augmentTarget: augmentTarget,
+            cancelToken: handle.cancelToken,
+          )) {
+            switch (ev) {
+              case StyleDistillStage(:final label):
+                handle.update(detail: label);
+                if (mounted) setState(() => _stageText = label);
+              case StyleDistillStreamDelta(:final event):
+                if (mounted) _progress.handle(event);
+                if (event is UsageReport) {
+                  unawaited(
+                    ledger.recordUsage(
                       usage: event,
                       category: UsageCategory.style,
                       provider: provider,
-                      effort: _effort,
+                      effort: effort,
                     ),
-              );
+                  );
+                }
+              case StyleDistillAnalysisReady(:final rawAnalysisJson):
+                await db.saveStyleDistillCache(
+                  jsonEncode({
+                    'sourceText': text,
+                    'sourceNote': sourceNote,
+                    'analysisRaw': rawAnalysisJson,
+                  }),
+                );
+              case StyleDistillCompleted(:final profile):
+                await db.upsertStyleProfile(
+                  StyleProfilesCompanion.insert(
+                    id: profile.id,
+                    name: profile.name,
+                    payloadJson: profile.toJsonString(),
+                    updatedAt: DateTime.now(),
+                  ),
+                );
+                await db.deleteStyleDistillCache();
+                if (mounted) {
+                  showZmSnackBar(context, '文风档案《${profile.name}》已入库');
+                  Navigator.of(context).pop();
+                }
             }
-          case StyleDistillAnalysisReady(:final rawAnalysisJson):
-            await db.saveStyleDistillCache(
-              jsonEncode({
-                'sourceText': text,
-                'sourceNote': _noteCtrl.text.trim(),
-                'analysisRaw': rawAnalysisJson,
-              }),
-            );
-          case StyleDistillCompleted(:final profile):
-            await db.upsertStyleProfile(
-              StyleProfilesCompanion.insert(
-                id: profile.id,
-                name: profile.name,
-                payloadJson: profile.toJsonString(),
-                updatedAt: DateTime.now(),
-              ),
-            );
-            await db.deleteStyleDistillCache();
-            if (mounted) {
-              showZmSnackBar(context, '文风档案《${profile.name}》已入库');
-              Navigator.of(context).pop();
-            }
+          }
+        } catch (e) {
+          if (mounted) setState(() => _error = '$e');
+          rethrow;
+        } finally {
+          if (mounted) {
+            _progress.finish();
+            setState(() => _running = false);
+          }
+          if (!taskCompleter.isCompleted) taskCompleter.complete();
         }
-      }
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      _progress.finish();
-      await BackgroundKeepAliveService.instance.release();
-      if (mounted) setState(() => _running = false);
-    }
+      },
+    );
+    await taskCompleter.future;
   }
 
   @override

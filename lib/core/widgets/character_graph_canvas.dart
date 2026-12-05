@@ -211,6 +211,8 @@ class CharacterGraphCanvas extends StatefulWidget {
     required this.nodes,
     required this.edges,
     this.onAddRelation,
+    this.onAiGenerateRelations,
+    this.aiGeneratingRelations = false,
     this.onEditRelation,
     this.onDeleteRelation,
   });
@@ -218,6 +220,8 @@ class CharacterGraphCanvas extends StatefulWidget {
   final List<GraphNode> nodes;
   final List<GraphEdge> edges;
   final VoidCallback? onAddRelation;
+  final VoidCallback? onAiGenerateRelations;
+  final bool aiGeneratingRelations;
   final ValueChanged<GraphEdge>? onEditRelation;
   final ValueChanged<GraphEdge>? onDeleteRelation;
 
@@ -405,6 +409,23 @@ class _CharacterGraphCanvasState extends State<CharacterGraphCanvas> {
                 onSelected: (v) => setState(() => _onlyDarkLine = v),
                 visualDensity: VisualDensity.compact,
               ),
+              if (widget.onAiGenerateRelations != null &&
+                  widget.nodes.length >= 2)
+                OutlinedButton.icon(
+                  onPressed: widget.aiGeneratingRelations
+                      ? null
+                      : widget.onAiGenerateRelations,
+                  icon: widget.aiGeneratingRelations
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.auto_awesome_rounded, size: 16),
+                  label: Text(
+                    widget.aiGeneratingRelations ? '推演中…' : 'AI 补全关系',
+                  ),
+                ),
               if (widget.onAddRelation != null)
                 FilledButton.tonalIcon(
                   onPressed: widget.onAddRelation,

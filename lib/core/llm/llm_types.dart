@@ -180,6 +180,20 @@ final class ContentDelta extends StreamEvent {
   final String text;
 }
 
+/// 流中遇到临时错误（如 503/断流）触发自动重试时发出的重置信号；
+/// 消费端收到后应清空本次已累积的部分草稿，避免重试后正文重复拼接。
+final class StreamRetryReset extends StreamEvent {
+  const StreamRetryReset({
+    required this.attempt,
+    required this.maxRetries,
+    required this.reason,
+  });
+
+  final int attempt;
+  final int maxRetries;
+  final String reason;
+}
+
 final class UsageReport extends StreamEvent {
   const UsageReport({
     required this.promptTokens,

@@ -11,6 +11,7 @@ import '../../core/llm/stream_progress.dart';
 import '../../core/llm/token_usage_ledger.dart';
 import '../../core/prompts/prompt_library.dart';
 import '../../core/security/api_key_vault.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/widgets/diff_preview_dialog.dart';
 import '../../core/widgets/effort_selector_bar.dart';
@@ -96,43 +97,63 @@ class _StyleEvalSheetState extends ConsumerState<StyleEvalSheet> {
       _result = null;
     });
     _progress.begin();
-    try {
-      final evalProvider = _resolveProvider(preferFastTool: true);
-      final client = await createClientForProvider(
-        evalProvider,
-        ref.read(apiKeyVaultProvider),
-        defaultReasoningEffort: _effort,
-      );
-      final evaluator = StyleEvaluator(
-        client: client,
-        library: ref.read(promptLibraryProvider),
-        providerExtra: evalProvider.systemPromptExtra,
-      );
-      final res = await evaluator.evaluate(
-        draft: widget.draft,
-        evalCard: widget.evalCard,
-        localReport: _localReport,
-        onEvent: _progress.handle,
-        cancelToken: _cancel,
-      );
-      unawaited(
-        ref
-            .read(tokenUsageLedgerProvider.notifier)
-            .recordUsage(
+    final evalProvider = _resolveProvider(preferFastTool: true);
+    final taskCenter = ref.read(aiTaskCenterProvider.notifier);
+    final vault = ref.read(apiKeyVaultProvider);
+    final lib = ref.read(promptLibraryProvider);
+    final ledger = ref.read(tokenUsageLedgerProvider.notifier);
+    final doneCompleter = Completer<void>();
+
+    taskCenter.startTask(
+      key: 'style_eval:${widget.chapterTitle}',
+      title: '风格体检《${widget.chapterTitle}》',
+      detail: '正在对照文风基准评测…',
+      externalCancelToken: _cancel,
+      runner: (handle) async {
+        try {
+          final client = await createClientForProvider(
+            evalProvider,
+            vault,
+            defaultReasoningEffort: _effort,
+          );
+          final evaluator = StyleEvaluator(
+            client: client,
+            library: lib,
+            providerExtra: evalProvider.systemPromptExtra,
+          );
+          final res = await evaluator.evaluate(
+            draft: widget.draft,
+            evalCard: widget.evalCard,
+            localReport: _localReport,
+            onEvent: (ev) {
+              if (mounted) _progress.handle(ev);
+              if (ev is ContentDelta) {
+                handle.update(detail: '正在生成体检建议…');
+              }
+            },
+            cancelToken: handle.cancelToken,
+          );
+          unawaited(
+            ledger.recordUsage(
               usage: _progress.lastCompletedUsage,
               category: UsageCategory.style,
               provider: evalProvider,
               chapterTitle: widget.chapterTitle,
               effort: _effort,
             ),
-      );
-      if (mounted) setState(() => _result = res);
-    } catch (e) {
-      if (mounted) setState(() => _error = '$e');
-    } finally {
-      _progress.finish();
-      if (mounted) setState(() => _running = false);
-    }
+          );
+          if (mounted) setState(() => _result = res);
+        } catch (e) {
+          if (mounted) setState(() => _error = '$e');
+          rethrow;
+        } finally {
+          _progress.finish();
+          if (mounted) setState(() => _running = false);
+          if (!doneCompleter.isCompleted) doneCompleter.complete();
+        }
+      },
+    );
+    await doneCompleter.future;
   }
 
   Future<void> _applyOneClickFix() async {

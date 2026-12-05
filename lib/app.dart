@@ -3,6 +3,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/router/app_router.dart';
+import 'core/tasks/ai_task_overlay.dart';
 import 'core/theme/app_theme.dart';
 
 class ZhiMingApp extends ConsumerWidget {
@@ -35,12 +36,15 @@ class ZhiMingApp extends ConsumerWidget {
         Brightness.dark,
         platform: platformOverride,
       ),
-      builder: mediaQueryTransform == null
-          ? null
-          : (ctx, child) => MediaQuery(
-              data: mediaQueryTransform!(MediaQuery.of(ctx)),
-              child: child ?? const SizedBox.shrink(),
-            ),
+      builder: (ctx, child) {
+        final content = child ?? const SizedBox.shrink();
+        final overlayed = AiTaskOverlay(child: content);
+        if (mediaQueryTransform == null) return overlayed;
+        return MediaQuery(
+          data: mediaQueryTransform!(MediaQuery.of(ctx)),
+          child: overlayed,
+        );
+      },
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
       localizationsDelegates: const [

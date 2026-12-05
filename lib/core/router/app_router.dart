@@ -19,8 +19,12 @@ import '../../features/workspace/novel_workspace_page.dart';
 import '../database/novel_repository.dart';
 import 'app_shell.dart';
 
+final GlobalKey<NavigatorState> appRouterNavigatorKey =
+    GlobalKey<NavigatorState>();
+
 final appRouterProvider = Provider<GoRouter>((ref) {
   return GoRouter(
+    navigatorKey: appRouterNavigatorKey,
     initialLocation: '/library',
     routes: [
       StatefulShellRoute.indexedStack(

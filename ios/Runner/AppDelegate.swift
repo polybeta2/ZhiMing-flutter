@@ -27,6 +27,9 @@ import WebKit
         withId: "zhiming/ephemeral_wkwebview"
       )
     }
+    if let proxyRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "ZhiMingSystemProxy") {
+      SystemProxyHandler.shared.register(messenger: proxyRegistrar.messenger())
+    }
   }
 }
 
@@ -603,5 +606,47 @@ final class EphemeralWKWebView: NSObject, FlutterPlatformView, WKScriptMessageHa
     didReceive message: WKScriptMessage
   ) {
     channel.invokeMethod("onMessage", arguments: message.body)
+  }
+}
+
+/// 读取 iOS 系统代理配置（CFNetworkCopySystemProxySettings），供 Dart HttpClient/WebSocket 跟随系统代理。
+final class SystemProxyHandler: NSObject {
+  static let shared = SystemProxyHandler()
+  private var channel: FlutterMethodChannel?
+
+  func register(messenger: FlutterBinaryMessenger) {
+    let ch = FlutterMethodChannel(name: "zhiming/system_proxy", binaryMessenger: messenger)
+    ch.setMethodCallHandler { call, result in
+      if call.method == "getSystemProxy" {
+        result(Self.readSystemProxy())
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    channel = ch
+  }
+
+  private static func readSystemProxy() -> [String: Any] {
+    guard let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] else {
+      return [:]
+    }
+    let httpEnable = (settings["HTTPEnable"] as? NSNumber)?.boolValue ?? false
+    let httpsEnable = (settings["HTTPSEnable"] as? NSNumber)?.boolValue ?? false
+    let httpProxy = (settings["HTTPProxy"] as? String) ?? ""
+    let httpPort = (settings["HTTPPort"] as? NSNumber)?.intValue ?? 0
+    let httpsProxy = (settings["HTTPSProxy"] as? String) ?? ""
+    let httpsPort = (settings["HTTPSPort"] as? NSNumber)?.intValue ?? 0
+    let exceptions = (settings["ExceptionsList"] as? [String]) ?? []
+    let pacUrl = (settings["ProxyAutoConfigURLString"] as? String) ?? ""
+    return [
+      "httpEnable": httpEnable,
+      "httpProxy": httpProxy,
+      "httpPort": httpPort,
+      "httpsEnable": httpsEnable,
+      "httpsProxy": httpsProxy,
+      "httpsPort": httpsPort,
+      "exceptionsList": exceptions,
+      "pacUrl": pacUrl,
+    ]
   }
 }

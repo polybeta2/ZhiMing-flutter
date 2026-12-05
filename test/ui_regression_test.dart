@@ -460,9 +460,9 @@ void main() {
         await flushAsyncAndPump(tester);
         expect(find.textContaining('model-alpha'), findsOneWidget);
 
-        expect(find.text('后台保活（iOS）'), findsOneWidget);
-        expect(find.textContaining('当前方案：不保活'), findsOneWidget);
-        await tester.tap(find.text('后台保活（iOS）'));
+        expect(find.text('自动后台保活（全 API 调用）'), findsOneWidget);
+        expect(find.textContaining('iOS 策略：不保活'), findsOneWidget);
+        await tester.tap(find.text('自动后台保活（全 API 调用）'));
         await flushAsyncAndPump(tester);
         expect(find.text('不保活'), findsOneWidget);
         expect(find.text('静音音频'), findsOneWidget);
@@ -471,22 +471,29 @@ void main() {
         await flushAsyncAndPump(tester);
         await tester.tap(find.text('完成'));
         await flushAsyncAndPump(tester);
-        expect(find.textContaining('当前方案：静音音频'), findsOneWidget);
+        expect(find.textContaining('iOS 策略：静音音频'), findsOneWidget);
 
-        await tester.tap(find.text('后台保活（iOS）'));
+        await tester.tap(find.text('自动后台保活（全 API 调用）'));
         await flushAsyncAndPump(tester);
         await tester.tap(find.text('持续位置获取'));
         await flushAsyncAndPump(tester);
         await tester.tap(find.text('完成'));
         await flushAsyncAndPump(tester);
-        expect(find.textContaining('当前方案：持续位置获取'), findsOneWidget);
+        expect(find.textContaining('iOS 策略：持续位置获取'), findsOneWidget);
 
+        await tester.scrollUntilVisible(
+          find.text('开发者工坊'),
+          200,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.ensureVisible(find.text('开发者工坊'));
+        await flushAsyncAndPump(tester);
         await tester.tap(find.text('开发者工坊'));
         await flushAsyncAndPump(tester);
-        expect(find.textContaining('31 套'), findsOneWidget);
+        expect(find.textContaining('34 套'), findsOneWidget);
         await tester.tap(find.text('确认进入'));
         await flushAsyncAndPump(tester);
-        expect(find.text('系统提示词（31）'), findsOneWidget);
+        expect(find.text('系统提示词（34）'), findsOneWidget);
         expect(find.text('5 维事实审稿 · 系统提示词'), findsOneWidget);
         await tester.scrollUntilVisible(
           find.text('写作导演 · 电影运镜与景别分层'),
@@ -498,7 +505,7 @@ void main() {
               .last,
         );
         expect(find.text('写作导演 · 电影运镜与景别分层'), findsOneWidget);
-        Navigator.of(tester.element(find.text('系统提示词（31）'))).pop();
+        Navigator.of(tester.element(find.text('系统提示词（34）'))).pop();
         await flushAsyncAndPump(tester);
 
         // 4) T1.3 (B7): 切换默认模型后设置页实时显示 model-beta；打开新书时编辑器胶囊也为 model-beta
@@ -506,6 +513,15 @@ void main() {
         await flushAsyncAndPump(tester);
         await tester.runAsync(() => db.makeDefaultProvider('p_b'));
         await flushAsyncAndPump(tester);
+        await tester.scrollUntilVisible(
+          find.textContaining('model-beta'),
+          -200,
+          scrollable: find
+              .byWidgetPredicate(
+                (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+              )
+              .last,
+        );
         expect(find.textContaining('model-beta'), findsOneWidget);
 
         await unmountAndDrain(tester);

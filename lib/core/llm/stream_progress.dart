@@ -18,6 +18,8 @@ class StreamProgressState {
     this.completionTokens = 0,
     this.cachedTokens = 0,
     this.lastUsage,
+    this.retryAttempt = 0,
+    this.retryMax = 0,
   });
 
   final StreamStage stage;
@@ -30,6 +32,8 @@ class StreamProgressState {
   final int completionTokens;
   final int cachedTokens;
   final UsageReport? lastUsage;
+  final int retryAttempt;
+  final int retryMax;
 
   bool get isActive => stage != StreamStage.idle;
   bool get hasReasoning => reasoningText.isNotEmpty || reasoningChars > 0;
@@ -42,9 +46,13 @@ class StreamProgressState {
     final cacheTag = cachedTokens > 0 && promptTokens > 0
         ? ' · 缓存命中 ${(cacheHitRate * 100).round()}%'
         : '';
+    final retryTag = retryAttempt > 0 && retryMax > 0
+        ? '（自动重试 $retryAttempt/$retryMax）'
+        : '';
     return switch (stage) {
       StreamStage.idle => '',
-      StreamStage.waitingFirstToken => '正在等待首 Token · $sec$cacheTag',
+      StreamStage.waitingFirstToken =>
+        '正在等待首 Token$retryTag · $sec$cacheTag',
       StreamStage.thinking => '深度思考 $reasoningChars 字 · $sec$cacheTag',
       StreamStage.outputting => '正在输出 $contentChars 字 · $sec$cacheTag',
     };
@@ -62,6 +70,8 @@ class StreamProgressState {
     int? cachedTokens,
     UsageReport? lastUsage,
     bool clearUsage = false,
+    int? retryAttempt,
+    int? retryMax,
   }) {
     return StreamProgressState(
       stage: stage ?? this.stage,
@@ -75,6 +85,8 @@ class StreamProgressState {
       completionTokens: completionTokens ?? this.completionTokens,
       cachedTokens: cachedTokens ?? this.cachedTokens,
       lastUsage: clearUsage ? null : (lastUsage ?? this.lastUsage),
+      retryAttempt: retryAttempt ?? this.retryAttempt,
+      retryMax: retryMax ?? this.retryMax,
     );
   }
 }
@@ -150,6 +162,17 @@ class StreamProgressTracker extends ValueNotifier<StreamProgressState> {
         value = value.copyWith(
           contentChars: nextCount,
           thinkingElapsedSeconds: _lastCompletedThinkingSeconds,
+        );
+      case StreamRetryReset(:final attempt, :final maxRetries):
+        _reasoningBuf.clear();
+        _thinkingStart = null;
+        _lastCompletedReasoningChars = 0;
+        _lastCompletedReasoningText = '';
+        _lastCompletedThinkingSeconds = 0;
+        _enter(StreamStage.waitingFirstToken, resetCounters: true);
+        value = value.copyWith(
+          retryAttempt: attempt,
+          retryMax: maxRetries,
         );
       case UsageReport():
         final mergedPrompt = event.promptTokens > 0

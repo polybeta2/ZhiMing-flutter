@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../core/database/app_database.dart';
 import '../../core/database/novel_repository.dart';
+import '../../core/tasks/ai_task_center.dart';
 import '../../core/theme/design_tokens.dart';
 import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/novel_domain.dart';
@@ -54,14 +55,23 @@ class NovelWorkspacePage extends ConsumerStatefulWidget {
 
 class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
   int _section = 0; // 0: 写作, 1: 大纲与伏笔, 2: 设定集, 3: 助手
+  final Set<int> _mountedSections = <int>{0};
   String? _selectedChapterId;
   bool _showRightRef = true;
   bool _checkedInitialCreation = false;
+  int _handledNavNonce = 0;
 
   @override
   void initState() {
     super.initState();
     _initSelection();
+  }
+
+  void _selectSection(int next) {
+    setState(() {
+      _section = next;
+      _mountedSections.add(next);
+    });
   }
 
   Future<void> _initSelection() async {
@@ -70,7 +80,7 @@ class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
     if (!mounted) return;
     if (pendingCreation && !_checkedInitialCreation) {
       _checkedInitialCreation = true;
-      setState(() => _section = 3);
+      _selectSection(3);
       return;
     }
     _checkedInitialCreation = true;
@@ -115,6 +125,25 @@ class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
     final width = MediaQuery.sizeOf(context).width;
     final isDesktop = width >= AppTokens.desktopBreakpoint;
 
+    final navReq = ref.watch(workspaceNavigationRequestProvider);
+    if (navReq != null &&
+        navReq.novelId == widget.novelId &&
+        navReq.nonce != _handledNavNonce) {
+      _handledNavNonce = navReq.nonce;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        setState(() {
+          if (navReq.section != null) {
+            _section = navReq.section!;
+            _mountedSections.add(navReq.section!);
+          }
+          if (navReq.chapterId != null) {
+            _selectedChapterId = navReq.chapterId;
+          }
+        });
+      });
+    }
+
     return asyncNovel.when(
       loading: () =>
           const Scaffold(body: Center(child: CircularProgressIndicator())),
@@ -146,7 +175,7 @@ class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
             ButtonSegment(value: 3, label: Text('助手')),
           ],
           selected: {_section},
-          onSelectionChanged: (s) => setState(() => _section = s.first),
+          onSelectionChanged: (s) => _selectSection(s.first),
         );
 
         return Scaffold(
@@ -219,51 +248,70 @@ class _NovelWorkspacePageState extends ConsumerState<NovelWorkspacePage> {
                     ),
                   ),
           ),
-          body: switch (_section) {
-            0 => _buildWritingSection(isDesktop),
-            1 => OutlineAndForeshadowView(
-              novelId: widget.novelId,
-              onPlanNewVolume: () {
-                ref
-                    .read(arcExpansionTriggerProvider(widget.novelId).notifier)
-                    .trigger();
-                setState(() => _section = 3);
-              },
-              onJumpToChapter: (chId) async {
-                if (isDesktop) {
-                  setState(() {
-                    _selectedChapterId = chId;
-                    _section = 0;
-                  });
-                } else {
-                  final ch = await ref.read(appDatabaseProvider).getChapter(chId);
-                  if (!context.mounted || ch == null) return;
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => Scaffold(
-                        appBar: AppBar(title: Text(ch.title)),
-                        body: ChapterEditorWidget(
-                          novelId: widget.novelId,
-                          chapterId: ch.id,
-                          onOpenStyleEval: widget.onOpenStyleEval,
-                          resolveStyleCard: widget.resolveStyleCard,
-                          resolveSourceWindow: widget.resolveSourceWindow,
-                        ),
-                      ),
-                    ),
-                  );
-                }
-              },
-            ),
-            2 => BookSettingsView(novelId: widget.novelId),
-            _ =>
-              widget.assistantBuilder?.call(context, widget.novelId) ??
-                  const ZmEmptyState(
-                    icon: Icons.chat_bubble_outline,
-                    title: '立项共创 & 写作助手',
-                    description: '将在 Phase 3 接入完整五阶段立项状态机与 zm-patch 写作助手。',
-                  ),
-          },
+          body: IndexedStack(
+            index: _section,
+            children: [
+              _mountedSections.contains(0)
+                  ? _buildWritingSection(isDesktop)
+                  : const SizedBox.shrink(),
+              _mountedSections.contains(1)
+                  ? OutlineAndForeshadowView(
+                      novelId: widget.novelId,
+                      onPlanNewVolume: () {
+                        ref
+                            .read(
+                              arcExpansionTriggerProvider(
+                                widget.novelId,
+                              ).notifier,
+                            )
+                            .trigger();
+                        _selectSection(3);
+                      },
+                      onJumpToChapter: (chId) async {
+                        if (isDesktop) {
+                          setState(() {
+                            _selectedChapterId = chId;
+                            _section = 0;
+                            _mountedSections.add(0);
+                          });
+                        } else {
+                          final ch = await ref
+                              .read(appDatabaseProvider)
+                              .getChapter(chId);
+                          if (!context.mounted || ch == null) return;
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => Scaffold(
+                                appBar: AppBar(title: Text(ch.title)),
+                                body: ChapterEditorWidget(
+                                  novelId: widget.novelId,
+                                  chapterId: ch.id,
+                                  onOpenStyleEval: widget.onOpenStyleEval,
+                                  resolveStyleCard: widget.resolveStyleCard,
+                                  resolveSourceWindow:
+                                      widget.resolveSourceWindow,
+                                ),
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                    )
+                  : const SizedBox.shrink(),
+              _mountedSections.contains(2)
+                  ? BookSettingsView(novelId: widget.novelId)
+                  : const SizedBox.shrink(),
+              _mountedSections.contains(3)
+                  ? (widget.assistantBuilder?.call(context, widget.novelId) ??
+                        const ZmEmptyState(
+                          icon: Icons.chat_bubble_outline,
+                          title: '立项共创 & 写作助手',
+                          description:
+                              '将在 Phase 3 接入完整五阶段立项状态机与 zm-patch 写作助手。',
+                        ))
+                  : const SizedBox.shrink(),
+            ],
+          ),
         );
       },
     );
