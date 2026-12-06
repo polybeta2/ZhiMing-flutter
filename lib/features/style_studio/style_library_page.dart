@@ -29,6 +29,7 @@ import '../../domain/models/style_models.dart';
 import '../../domain/style/builtin_style_presets.dart';
 import '../../domain/style/style_card_renderer.dart';
 import '../../domain/style/style_distillation_service.dart';
+import 'style_profile_editor_page.dart';
 
 /// 文风库主页面：蒸馏新档案、多档案融合、JSON 导入导出、档案详情编辑与追加增量蒸馏
 class StyleLibraryPage extends ConsumerWidget {
@@ -236,180 +237,167 @@ class StyleLibraryPage extends ConsumerWidget {
     nameCtrl.dispose();
   }
 
-  Future<void> _openBuiltInPresets(
-    BuildContext context,
-    WidgetRef ref,
-    List<StyleProfileData> existingProfiles,
-  ) async {
-    final existingIds = existingProfiles.map((p) => p.id).toSet();
-    final presets = BuiltInStylePresets.all;
-    final notImported = presets
-        .where((s) => !existingIds.contains(s.id))
-        .map((s) => s.id)
-        .toSet();
-    final selectedIds = notImported.isNotEmpty
-        ? notImported
-        : presets.map((s) => s.id).toSet();
-
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModal) {
-          final cs = Theme.of(ctx).colorScheme;
-          return AlertDialog(
-            title: const Text('导入内置精选文风'),
-            content: SizedBox(
-              width: 500,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 420),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '融合番茄自然网文、起点万订名作与文学经典机制，零 Token 即刻绑定，导入后可自由编辑或按层融合。',
-                      style: Theme.of(ctx).textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 4,
-                      children: [
-                        ActionChip(
-                          label: const Text('全选'),
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => setModal(() {
-                            selectedIds.addAll(presets.map((s) => s.id));
-                          }),
-                        ),
-                        ActionChip(
-                          label: const Text('清空'),
-                          visualDensity: VisualDensity.compact,
-                          onPressed: () => setModal(selectedIds.clear),
-                        ),
-                        if (notImported.isNotEmpty &&
-                            notImported.length < presets.length)
-                          ActionChip(
-                            label: Text('仅选未导入 (${notImported.length})'),
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () => setModal(() {
-                              selectedIds
-                                ..clear()
-                                ..addAll(notImported);
-                            }),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    Flexible(
-                      child: SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            for (final cat in BuiltInStylePresets.categories)
-                              ...() {
-                                final group = presets
-                                    .where((s) => s.category == cat)
-                                    .toList();
-                                if (group.isEmpty) return const <Widget>[];
-                                return [
-                                  Padding(
-                                    padding: const EdgeInsets.only(
-                                      top: 8,
-                                      bottom: 2,
-                                    ),
-                                    child: Text(
-                                      '$cat（${group.length} 套）',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        color: cs.primary,
-                                      ),
-                                    ),
-                                  ),
-                                  for (final spec in group)
-                                    CheckboxListTile(
-                                      dense: true,
-                                      contentPadding: EdgeInsets.zero,
-                                      controlAffinity:
-                                          ListTileControlAffinity.leading,
-                                      value: selectedIds.contains(spec.id),
-                                      title: Text(
-                                        existingIds.contains(spec.id)
-                                            ? '${spec.name}（已导入）'
-                                            : spec.name,
-                                        style: const TextStyle(
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                      subtitle: Text(
-                                        '${spec.subtitle}\n适用：${spec.bestFor}',
-                                        style: const TextStyle(fontSize: 12),
-                                      ),
-                                      onChanged: (checked) => setModal(() {
-                                        if (checked == true) {
-                                          selectedIds.add(spec.id);
-                                        } else {
-                                          selectedIds.remove(spec.id);
-                                        }
-                                      }),
-                                    ),
-                                ];
-                              }(),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+  Widget _buildProfileCard(
+    BuildContext context, {
+    required AppDatabase db,
+    required StyleProfileData p,
+    required bool isBuiltIn,
+    required bool isCustomized,
+    String? subtitleHint,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return Card(
+      child: ListTile(
+        contentPadding: const EdgeInsets.all(AppTokens.s3),
+        title: Row(
+          children: [
+            Flexible(
+              child: Text(
+                p.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600),
               ),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.of(ctx).pop(false),
-                child: const Text('取消'),
+            const SizedBox(width: 6),
+            if (isBuiltIn)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.secondaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '内置',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSecondaryContainer,
+                  ),
+                ),
+              )
+            else
+              Chip(
+                label: Text(
+                  '置信 ${p.confidence}',
+                  style: const TextStyle(fontSize: 10),
+                ),
+                visualDensity: VisualDensity.compact,
               ),
-              FilledButton(
-                onPressed: selectedIds.isEmpty
-                    ? null
-                    : () => Navigator.of(ctx).pop(true),
-                child: Text('导入所选 (${selectedIds.length})'),
+            if (isCustomized) ...[
+              const SizedBox(width: 6),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.tertiaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  '已自定义',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onTertiaryContainer,
+                  ),
+                ),
               ),
             ],
-          );
-        },
+          ],
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (subtitleHint != null && subtitleHint.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                subtitleHint,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ],
+            if (p.fingerprintSummary.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                p.fingerprintSummary,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+            if (p.tags.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                children: [
+                  for (final t in p.tags.take(6))
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.primary.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        t,
+                        style: TextStyle(fontSize: 11, color: cs.primary),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ],
+        ),
+        trailing: isBuiltIn
+            ? (isCustomized
+                  ? IconButton(
+                      tooltip: '恢复默认',
+                      icon: const Icon(Icons.restore_rounded),
+                      onPressed: () async {
+                        final ok = await showZmConfirmDialog(
+                          context,
+                          title: '恢复「${p.name}」为出厂默认？',
+                          message: '仅重置你的本地修改，已绑定此文风的作品保持绑定。',
+                          confirmLabel: '恢复默认',
+                          destructive: true,
+                        );
+                        if (ok) {
+                          await db.resetBuiltInStyleOverride(p.id);
+                          if (context.mounted) {
+                            showZmSnackBar(context, '已恢复出厂默认');
+                          }
+                        }
+                      },
+                    )
+                  : const Icon(Icons.chevron_right))
+            : IconButton(
+                icon: Icon(Icons.delete_outline, color: cs.error),
+                onPressed: () async {
+                  final ok = await showZmConfirmDialog(
+                    context,
+                    title: '删除文风档案「${p.name}」？',
+                    message: '所有绑定该档案的作品将自动解绑。',
+                    confirmLabel: '删除',
+                    destructive: true,
+                  );
+                  if (ok) {
+                    await db.deleteStyleProfileUnbinding(p.id);
+                  }
+                },
+              ),
+        onTap: () => Navigator.of(context).push(
+          MaterialPageRoute(
+            builder: (_) => StyleProfileEditorPage(
+              profile: p,
+              isCustomizedBuiltIn: isCustomized,
+              onAugment: () => _openDistill(context, augmentTarget: p),
+            ),
+          ),
+        ),
       ),
     );
-
-    if (ok != true || selectedIds.isEmpty) return;
-    final db = ref.read(appDatabaseProvider);
-    var added = 0;
-    var updated = 0;
-    for (final spec in presets) {
-      if (!selectedIds.contains(spec.id)) continue;
-      final profile = spec.build();
-      if (existingIds.contains(profile.id)) {
-        updated++;
-      } else {
-        added++;
-      }
-      await db.upsertStyleProfile(
-        StyleProfilesCompanion.insert(
-          id: profile.id,
-          name: profile.name,
-          payloadJson: profile.toJsonString(),
-          updatedAt: DateTime.now(),
-        ),
-      );
-    }
-    if (context.mounted) {
-      showZmSnackBar(
-        context,
-        '已导入内置文风：新增 $added 份${updated > 0 ? '，更新 $updated 份' : ''}',
-      );
-    }
   }
 
   @override
@@ -421,49 +409,35 @@ class StyleLibraryPage extends ConsumerWidget {
       stream: db.watchStyleProfiles(),
       builder: (context, snap) {
         final rows = snap.data ?? const [];
-        final profiles = [
-          for (final r in rows)
-            StyleProfileData.fromJson(jsonDecode(r.payloadJson)),
-        ];
+        final allProfiles = BuiltInStylePresets.mergeWithDbRows(rows);
+        final customProfiles = allProfiles
+            .where((p) => !BuiltInStylePresets.isBuiltInId(p.id))
+            .toList();
+        final customizedBuiltIns = BuiltInStylePresets.customizedBuiltInIds(
+          rows,
+        );
+        final builtInById = {
+          for (final p in allProfiles)
+            if (BuiltInStylePresets.isBuiltInId(p.id)) p.id: p,
+        };
 
         return Scaffold(
           appBar: AppBar(
             title: const Text('文风库'),
             actions: [
-              if (MediaQuery.sizeOf(context).width >= 430)
-                IconButton(
-                  tooltip: '内置精选文风',
-                  icon: const Icon(Icons.auto_awesome_outlined),
-                  onPressed: () =>
-                      _openBuiltInPresets(context, ref, profiles),
-                ),
-              if (profiles.length >= 2)
-                IconButton(
-                  tooltip: '多档案按层融合',
-                  icon: const Icon(Icons.merge_type_rounded),
-                  onPressed: () => _openFusion(context, ref, profiles),
-                ),
+              IconButton(
+                tooltip: '多档案按层融合',
+                icon: const Icon(Icons.merge_type_rounded),
+                onPressed: () => _openFusion(context, ref, allProfiles),
+              ),
               PopupMenuButton<String>(
-                tooltip: '预设与导入导出',
+                tooltip: '导入 / 导出',
                 onSelected: (v) {
-                  if (v == 'presets') {
-                    _openBuiltInPresets(context, ref, profiles);
-                  }
                   if (v == 'import') _importJson(context, ref);
-                  if (v == 'export') _exportJson(context, profiles);
+                  if (v == 'export') _exportJson(context, allProfiles);
                 },
-                itemBuilder: (_) => [
+                itemBuilder: (_) => const [
                   PopupMenuItem(
-                    value: 'presets',
-                    child: ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.auto_awesome_outlined),
-                      title: Text(
-                        '内置精选文风（${BuiltInStylePresets.all.length} 套）',
-                      ),
-                    ),
-                  ),
-                  const PopupMenuItem(
                     value: 'import',
                     child: ListTile(
                       dense: true,
@@ -471,7 +445,7 @@ class StyleLibraryPage extends ConsumerWidget {
                       title: Text('导入 JSON 档案'),
                     ),
                   ),
-                  const PopupMenuItem(
+                  PopupMenuItem(
                     value: 'export',
                     child: ListTile(
                       dense: true,
@@ -489,144 +463,74 @@ class StyleLibraryPage extends ConsumerWidget {
               const SizedBox(width: AppTokens.s3),
             ],
           ),
-          body: profiles.isEmpty
-              ? ZmEmptyState(
-                  icon: Icons.text_format_rounded,
-                  title: '还没有文风档案',
-                  description:
-                      '导入内置精选网文预设即可零 Token 起步，或导入小说样本由 AI 蒸馏七层语言机制与反 AI 味风格卡，支持按层融合跨书复用。',
-                  action: Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    alignment: WrapAlignment.center,
-                    children: [
-                      FilledButton.icon(
-                        onPressed: () =>
-                            _openBuiltInPresets(context, ref, profiles),
-                        icon: const Icon(Icons.auto_awesome_outlined),
-                        label: Text(
-                          '导入精选文风（${BuiltInStylePresets.all.length} 套）',
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 880),
+              child: ListView(
+                padding: const EdgeInsets.all(AppTokens.s4),
+                children: [
+                  if (customProfiles.isNotEmpty) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        '我的文风档案（${customProfiles.length}）',
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                      OutlinedButton.icon(
-                        onPressed: () => _openDistill(context),
-                        icon: const Icon(Icons.science_outlined),
-                        label: const Text('自行蒸馏文风'),
+                    ),
+                    for (final p in customProfiles) ...[
+                      _buildProfileCard(
+                        context,
+                        db: db,
+                        p: p,
+                        isBuiltIn: false,
+                        isCustomized: false,
                       ),
+                      const SizedBox(height: AppTokens.s3),
                     ],
-                  ),
-                )
-              : Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 880),
-                    child: ListView.separated(
-                      padding: const EdgeInsets.all(AppTokens.s4),
-                      itemCount: profiles.length,
-                      separatorBuilder: (_, _) =>
-                          const SizedBox(height: AppTokens.s3),
-                      itemBuilder: (_, i) {
-                        final p = profiles[i];
-                        return Card(
-                          child: ListTile(
-                            contentPadding: const EdgeInsets.all(AppTokens.s3),
-                            title: Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    p.name,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                Chip(
-                                  label: Text(
-                                    '置信 ${p.confidence}',
-                                    style: const TextStyle(fontSize: 10),
-                                  ),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                              ],
-                            ),
-                            subtitle: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                if (p.fingerprintSummary.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    p.fingerprintSummary,
-                                    maxLines: 2,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ],
-                                if (p.tags.isNotEmpty) ...[
-                                  const SizedBox(height: 6),
-                                  Wrap(
-                                    spacing: 6,
-                                    runSpacing: 4,
-                                    children: [
-                                      for (final t in p.tags.take(6))
-                                        Container(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 8,
-                                            vertical: 2,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: cs.primary.withValues(
-                                              alpha: 0.1,
-                                            ),
-                                            borderRadius: BorderRadius.circular(
-                                              10,
-                                            ),
-                                          ),
-                                          child: Text(
-                                            t,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              color: cs.primary,
-                                            ),
-                                          ),
-                                        ),
-                                    ],
-                                  ),
-                                ],
-                              ],
-                            ),
-                            trailing: IconButton(
-                              icon: Icon(Icons.delete_outline, color: cs.error),
-                              onPressed: () async {
-                                final ok = await showZmConfirmDialog(
-                                  context,
-                                  title: '删除文风档案「${p.name}」？',
-                                  message: '所有绑定该档案的作品将自动解绑。',
-                                  confirmLabel: '删除',
-                                  destructive: true,
-                                );
-                                if (ok) {
-                                  await db.deleteStyleProfileUnbinding(p.id);
-                                }
-                              },
-                            ),
-                            onTap: () => Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => _StyleProfileDetailPage(
-                                  profile: p,
-                                  onAugment: () => _openDistill(
-                                    context,
-                                    augmentTarget: p,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        );
-                      },
+                    const SizedBox(height: AppTokens.s2),
+                  ],
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(
+                      '内置精选文风（${BuiltInStylePresets.all.length} 套 · 点击可编辑，支持直接绑定与融合）',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
-                ),
+                  for (final cat in BuiltInStylePresets.categories) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 10, bottom: 6),
+                      child: Text(
+                        cat,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: cs.primary,
+                        ),
+                      ),
+                    ),
+                    for (final spec
+                        in BuiltInStylePresets.all.where(
+                          (s) => s.category == cat,
+                        )) ...[
+                      _buildProfileCard(
+                        context,
+                        db: db,
+                        p: builtInById[spec.id] ?? spec.build(),
+                        isBuiltIn: true,
+                        isCustomized: customizedBuiltIns.contains(spec.id),
+                        subtitleHint: '${spec.subtitle} · 适用：${spec.bestFor}',
+                      ),
+                      const SizedBox(height: AppTokens.s3),
+                    ],
+                  ],
+                ],
+              ),
+            ),
+          ),
         );
       },
     );
@@ -983,198 +887,6 @@ class _StyleDistillSheetState extends ConsumerState<_StyleDistillSheet> {
             label: const Text('开始四阶段蒸馏'),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _StyleProfileDetailPage extends ConsumerStatefulWidget {
-  const _StyleProfileDetailPage({
-    required this.profile,
-    required this.onAugment,
-  });
-
-  final StyleProfileData profile;
-  final VoidCallback onAugment;
-
-  @override
-  ConsumerState<_StyleProfileDetailPage> createState() =>
-      _StyleProfileDetailPageState();
-}
-
-class _StyleProfileDetailPageState
-    extends ConsumerState<_StyleProfileDetailPage> {
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _fpCtrl;
-  late final TextEditingController _mustCtrl;
-  late final TextEditingController _avoidCtrl;
-
-  @override
-  void initState() {
-    super.initState();
-    _nameCtrl = TextEditingController(text: widget.profile.name);
-    _fpCtrl = TextEditingController(text: widget.profile.fingerprintSummary);
-    _mustCtrl = TextEditingController(text: widget.profile.mustRules.join('\n'));
-    _avoidCtrl = TextEditingController(
-      text: widget.profile.avoidRules.join('\n'),
-    );
-  }
-
-  @override
-  void dispose() {
-    _nameCtrl.dispose();
-    _fpCtrl.dispose();
-    _mustCtrl.dispose();
-    _avoidCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _save() async {
-    final p = widget.profile;
-    p.name = _nameCtrl.text.trim().isEmpty ? p.name : _nameCtrl.text.trim();
-    p.fingerprintSummary = _fpCtrl.text.trim();
-    p.mustRules = _mustCtrl.text
-        .split('\n')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    p.avoidRules = _avoidCtrl.text
-        .split('\n')
-        .map((e) => e.trim())
-        .where((e) => e.isNotEmpty)
-        .toList();
-    p.updatedAt = DateTime.now();
-
-    await ref
-        .read(appDatabaseProvider)
-        .upsertStyleProfile(
-          StyleProfilesCompanion.insert(
-            id: p.id,
-            name: p.name,
-            payloadJson: p.toJsonString(),
-            updatedAt: p.updatedAt,
-          ),
-        );
-    if (mounted) {
-      showZmSnackBar(context, '文风档案已保存');
-      Navigator.of(context).pop();
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = widget.profile;
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(p.name),
-        actions: [
-          TextButton.icon(
-            onPressed: widget.onAugment,
-            icon: const Icon(Icons.add_chart_rounded, size: 18),
-            label: const Text('追加样本'),
-          ),
-          FilledButton(onPressed: _save, child: const Text('保存')),
-          const SizedBox(width: AppTokens.s3),
-        ],
-      ),
-      body: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 820),
-          child: ListView(
-            padding: const EdgeInsets.all(AppTokens.s4),
-            children: [
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(AppTokens.s4),
-                  child: Column(
-                    children: [
-                      TextField(
-                        controller: _nameCtrl,
-                        decoration: const InputDecoration(labelText: '档案名称'),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: _fpCtrl,
-                        minLines: 2,
-                        maxLines: 5,
-                        decoration: const InputDecoration(
-                          labelText: '风格指纹小结',
-                          alignLabelWithHint: true,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: _mustCtrl,
-                        minLines: 4,
-                        maxLines: 10,
-                        decoration: const InputDecoration(
-                          labelText: '必遵规则（每行一条）',
-                          alignLabelWithHint: true,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      TextField(
-                        controller: _avoidCtrl,
-                        minLines: 3,
-                        maxLines: 8,
-                        decoration: const InputDecoration(
-                          labelText: '反面清单（每行一条）',
-                          alignLabelWithHint: true,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: AppTokens.s3),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(AppTokens.s4),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        '运行时注入预览（Writing Variant）',
-                        style: TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      const SizedBox(height: 8),
-                      SelectableText(
-                        StyleCardRenderer.render(p, StyleCardVariant.writing),
-                        style: const TextStyle(fontSize: 12.5, height: 1.55),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              if (p.corrections.isNotEmpty) ...[
-                const SizedBox(height: AppTokens.s3),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(AppTokens.s4),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '增量修正日志（最近 ${p.corrections.length} 条）',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 8),
-                        for (final c in p.corrections.reversed.take(10))
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 6),
-                            child: Text(
-                              '• ${c.field}: 「${c.before}」→「${c.after}」（${c.reason}）',
-                              style: const TextStyle(fontSize: 12),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
       ),
     );
   }

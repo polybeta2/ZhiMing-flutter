@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import '../../core/database/app_database.dart';
 import '../models/style_models.dart';
 
 /// 内置精选文风预设规格（零 Token 开箱即用，支持导入文风库后编辑或按层融合）
@@ -114,6 +117,68 @@ abstract final class BuiltInStylePresets {
       build: _buildCoolWitSciFi,
     ),
   ];
+
+  static final Set<String> _builtInIdSet = {for (final s in all) s.id};
+
+  static bool isBuiltInId(String? id) =>
+      id != null && _builtInIdSet.contains(id);
+
+  static BuiltInStylePresetSpec? specById(String? id) {
+    if (id == null || id.isEmpty) return null;
+    for (final s in all) {
+      if (s.id == id) return s;
+    }
+    return null;
+  }
+
+  static Set<String> customizedBuiltInIds(List<StyleProfile> dbRows) => {
+    for (final r in dbRows)
+      if (isBuiltInId(r.id)) r.id,
+  };
+
+  static StyleProfileData? _tryParseRow(StyleProfile row) {
+    try {
+      return StyleProfileData.fromJson(jsonDecode(row.payloadJson));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 将数据库已保存的用户自定义文风 + 内置覆写与出厂 10 套内置文风合并：
+  /// - 用户新建/蒸馏/融合档案置顶（保留 updatedAt 倒序）；
+  /// - 内置文风按分类顺序紧随其后，若有本地覆写行则优先采用覆写版本。
+  static List<StyleProfileData> mergeWithDbRows(List<StyleProfile> dbRows) {
+    final customProfiles = <StyleProfileData>[];
+    final overrideMap = <String, StyleProfileData>{};
+    for (final row in dbRows) {
+      final parsed = _tryParseRow(row);
+      if (parsed == null) continue;
+      if (isBuiltInId(row.id)) {
+        overrideMap[row.id] = parsed;
+      } else {
+        customProfiles.add(parsed);
+      }
+    }
+    final builtInProfiles = [
+      for (final spec in all) overrideMap[spec.id] ?? spec.build(),
+    ];
+    return [...customProfiles, ...builtInProfiles];
+  }
+
+  /// 按 ID 解析文风档案（优先读取数据库记录或内置覆写，未覆写时回退到出厂内置预设）。
+  static StyleProfileData? resolveById(
+    String? id,
+    List<StyleProfile> dbRows,
+  ) {
+    if (id == null || id.isEmpty) return null;
+    for (final row in dbRows) {
+      if (row.id == id) {
+        final parsed = _tryParseRow(row);
+        if (parsed != null) return parsed;
+      }
+    }
+    return specById(id)?.build();
+  }
 
   static StyleProfileData _buildLightContrast() {
     return StyleProfileData(

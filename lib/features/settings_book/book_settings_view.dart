@@ -23,6 +23,7 @@ import '../../domain/models/blueprint_models.dart' show BlueprintRelation;
 import '../../domain/models/novel_domain.dart';
 import '../../domain/models/source_profile_models.dart'
     show normalizeRelationType;
+import '../../domain/style/builtin_style_presets.dart';
 import '../../domain/writing/writing_director_config.dart';
 
 /// 作品设定集：将原版散落的「基本信息/文风/R18」「角色卡」「世界观」统一收口为单页三段切换
@@ -252,7 +253,9 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                     child: StreamBuilder<List<StyleProfile>>(
                       stream: stylesStream,
                       builder: (context, snap) {
-                        final profiles = snap.data ?? const [];
+                        final profiles = BuiltInStylePresets.mergeWithDbRows(
+                          snap.data ?? const [],
+                        );
                         return Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
@@ -263,6 +266,7 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                             ),
                             const SizedBox(height: 8),
                             DropdownButtonFormField<String?>(
+                              isExpanded: true,
                               initialValue: profiles.any(
                                       (p) => p.id == novel.activeStyleProfileId,
                                     )
@@ -279,7 +283,13 @@ class _BasicMetaPaneState extends ConsumerState<_BasicMetaPane> {
                                 for (final p in profiles)
                                   DropdownMenuItem<String?>(
                                     value: p.id,
-                                    child: Text(p.name),
+                                    child: Text(
+                                      BuiltInStylePresets.isBuiltInId(p.id)
+                                          ? '【内置】${p.name}'
+                                          : p.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
                                   ),
                               ],
                               onChanged: (val) async {

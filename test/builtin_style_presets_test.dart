@@ -1,18 +1,47 @@
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:zhiming/core/database/app_database.dart';
+import 'package:zhiming/core/database/novel_repository.dart';
+import 'package:zhiming/core/llm/provider_client_factory.dart';
 import 'package:zhiming/core/prompts/prompt_library.dart';
 import 'package:zhiming/core/prompts/prompt_limits.dart';
+import 'package:zhiming/core/security/api_key_vault.dart';
+import 'package:zhiming/core/storage/blob_store.dart';
 import 'package:zhiming/core/theme/app_theme.dart';
 import 'package:zhiming/domain/style/builtin_style_presets.dart';
 import 'package:zhiming/domain/style/style_card_renderer.dart';
 import 'package:zhiming/domain/writing/prose_checker.dart';
 import 'package:zhiming/domain/writing/writing_director_composer.dart';
 import 'package:zhiming/domain/writing/writing_director_config.dart';
+import 'package:zhiming/features/editor/chapter_editor_widget.dart';
+import 'package:zhiming/features/source_archive/source_injection_helper.dart';
 import 'package:zhiming/features/style_studio/style_library_page.dart';
+
+class _MemBlobStore extends BlobStore {
+  final Map<String, String> _data = {};
+
+  @override
+  Future<void> saveText(String kind, String id, String text) async {
+    _data['$kind/$id'] = text;
+  }
+
+  @override
+  Future<String?> loadText(String kind, String id) async =>
+      _data['$kind/$id'];
+
+  @override
+  Future<bool> exists(String kind, String id) async =>
+      _data.containsKey('$kind/$id');
+
+  @override
+  Future<void> delete(String kind, String id) async {
+    _data.remove('$kind/$id');
+  }
+}
 
 void main() {
   group('BuiltInStylePresets & Tomato/Qidian/Classic distillation fusion', () {
@@ -93,6 +122,82 @@ void main() {
           );
         }
       }
+    });
+
+    test('mergeWithDbRows, resolveById & SourceAndStyleBridge resolve built-in styles on empty DB and support non-unbinding override reset', () async {
+      final db = AppDatabase(NativeDatabase.memory());
+      final repo = NovelRepository(db);
+      final blobs = _MemBlobStore();
+      final bridge = SourceAndStyleBridge(db: db, blobs: blobs);
+      addTearDown(db.close);
+
+      // 1) 空库直接解析所有 10 套内置文风与运行时卡片
+      final mergedEmpty = BuiltInStylePresets.mergeWithDbRows(
+        await db.getStyleProfiles(),
+      );
+      expect(mergedEmpty.length, 10);
+
+      const targetId = 'builtin.tomato.light_contrast';
+      final cardDefault = await bridge.resolveStyleCard(targetId);
+      expect(cardDefault, contains('番茄轻喜反差流（融合主力）'));
+
+      // 绑定作品到内置文风 ID
+      final novelId = await repo.createBlankNovel(title: '内置文风绑定测试书');
+      await repo.updateNovelMeta(
+        novelId,
+        activeStyleProfileId: const Value(targetId),
+      );
+
+      // 2) 保存用户本地覆写到 style_profiles 表，验证优先命中覆写版本且自定义文风排在前面
+      final edited = BuiltInStylePresets.specById(targetId)!.build();
+      edited.name = '番茄轻喜反差·魔改版';
+      edited.mustRules = ['自定义强约束：每段不超过40字', ...edited.mustRules];
+      await db.upsertStyleProfile(
+        StyleProfilesCompanion.insert(
+          id: targetId,
+          name: edited.name,
+          payloadJson: edited.toJsonString(),
+          updatedAt: DateTime.now(),
+        ),
+      );
+      final customId = 'custom.user.1';
+      await db.upsertStyleProfile(
+        StyleProfilesCompanion.insert(
+          id: customId,
+          name: '用户自建冷冽风',
+          payloadJson: BuiltInStylePresets.specById(
+            'builtin.qidian.cold_horror',
+          )!.build().deepCopy().toJsonString().replaceFirst(
+            'builtin.qidian.cold_horror',
+            customId,
+          ).replaceFirst('规则怪谈·冷硬写实流', '用户自建冷冽风'),
+          updatedAt: DateTime.now(),
+        ),
+      );
+
+      final rowsWithOverride = await db.getStyleProfiles();
+      final merged = BuiltInStylePresets.mergeWithDbRows(rowsWithOverride);
+      expect(merged.length, 11);
+      expect(merged.first.id, customId); // 用户档案置顶
+      expect(
+        BuiltInStylePresets.customizedBuiltInIds(rowsWithOverride),
+        {targetId},
+      );
+      final cardOverridden = await bridge.resolveStyleCard(targetId);
+      expect(cardOverridden, contains('番茄轻喜反差·魔改版'));
+      expect(cardOverridden, contains('每段不超过40字'));
+
+      // 3) 恢复出厂默认仅删覆写行，不解绑小说 activeStyleProfileId
+      await db.resetBuiltInStyleOverride(targetId);
+      expect(
+        BuiltInStylePresets.customizedBuiltInIds(await db.getStyleProfiles()),
+        isEmpty,
+      );
+      final novelAfterReset = await db.getNovel(novelId);
+      expect(novelAfterReset?.activeStyleProfileId, targetId);
+      final cardRestored = await bridge.resolveStyleCard(targetId);
+      expect(cardRestored, contains('番茄轻喜反差流（融合主力）'));
+      expect(cardRestored, isNot(contains('魔改版')));
     });
 
     test('StyleFusion.fuse supports cross-category fusion (Tomato base + Classic minimalist layers)', () {
@@ -179,7 +284,7 @@ void main() {
     });
   });
 
-  group('StyleLibraryPage built-in preset import UI', () {
+  group('StyleLibraryPage & ChapterEditorWidget native built-in styles UI', () {
     Future<void> pumpTicks(WidgetTester tester, {int rounds = 4}) async {
       for (var i = 0; i < rounds; i++) {
         await tester.runAsync(
@@ -191,7 +296,7 @@ void main() {
     }
 
     testWidgets(
-      'groups 10 presets by category, supports select/clear, imports idempotently at 375x667',
+      'StyleLibraryPage shows all 10 built-in styles out of the box, edits via form/JSON, and restores default at 375x667',
       (tester) async {
         SharedPreferences.setMockInitialValues({});
         tester.view.physicalSize = const Size(750, 1334); // 375x667 @2x
@@ -221,48 +326,159 @@ void main() {
           );
           await pumpTicks(tester);
 
-          expect(find.text('导入精选文风（10 套）'), findsOneWidget);
+          // 空库直接可见内置文风分组，无需任何手动导入
+          expect(find.text('番茄轻喜反差流（融合主力）'), findsOneWidget);
+          expect(find.text('番茄自然网文'), findsOneWidget);
+          expect(find.textContaining('内置精选文风（10 套'), findsOneWidget);
 
-          await tester.tap(find.text('导入精选文风（10 套）'));
+          // 点击进入编辑页，测试表单/JSON 切换及保存覆写
+          await tester.tap(find.text('番茄轻喜反差流（融合主力）'));
           await pumpTicks(tester, rounds: 3);
 
-          expect(find.text('导入内置精选文风'), findsOneWidget);
-          expect(find.text('番茄自然网文（3 套）'), findsOneWidget);
-          expect(find.text('起点万订殿堂（5 套）'), findsOneWidget);
-          expect(find.text('文学经典质感（2 套）'), findsOneWidget);
-          expect(find.text('导入所选 (10)'), findsOneWidget);
+          expect(find.text('表单编辑'), findsOneWidget);
+          expect(find.text('完整 JSON（高级）'), findsOneWidget);
 
-          // 清空后再全选
-          await tester.tap(find.text('清空'));
+          await tester.tap(find.text('完整 JSON（高级）'));
           await pumpTicks(tester, rounds: 2);
-          expect(find.text('导入所选 (0)'), findsOneWidget);
+          expect(find.text('完整七层文风 JSON（id 已锁定不可改）'), findsOneWidget);
 
-          await tester.tap(find.text('全选'));
+          await tester.tap(find.text('表单编辑'));
           await pumpTicks(tester, rounds: 2);
-          expect(find.text('导入所选 (10)'), findsOneWidget);
 
-          await tester.tap(find.text('导入所选 (10)'));
+          await tester.enterText(
+            find.widgetWithText(TextField, '档案名称'),
+            '番茄轻喜反差·自改版',
+          );
+          await tester.pump();
+          await tester.tap(find.text('保存'));
+          await pumpTicks(tester, rounds: 8);
+          await tester.pump(const Duration(milliseconds: 450));
+
+          // 返回文风库后立即看到已自定义徽章与新名称
+          expect(find.text('番茄轻喜反差·自改版'), findsOneWidget);
+          expect(find.text('已自定义'), findsOneWidget);
+
+          // 恢复出厂默认
+          await tester.tap(find.byTooltip('恢复默认'));
+          await pumpTicks(tester, rounds: 3);
+          await tester.tap(find.text('恢复默认'));
+          await pumpTicks(tester, rounds: 8);
+          await tester.pump(const Duration(milliseconds: 300));
+
+          expect(find.text('番茄轻喜反差流（融合主力）'), findsOneWidget);
+          expect(find.text('已自定义'), findsNothing);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump(const Duration(milliseconds: 50));
+          await tester.runAsync(() => db.close());
+        } finally {
+          FlutterError.onError = prevOnError;
+        }
+        expect(errors, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'ChapterEditorWidget session style picker lists built-in styles on empty DB and allows switching at 375x667',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        tester.view.physicalSize = const Size(750, 1334); // 375x667 @2x
+        tester.view.devicePixelRatio = 2.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final db = AppDatabase(NativeDatabase.memory());
+        final blobs = _MemBlobStore();
+        final vault = InMemoryApiKeyVault();
+        final repo = NovelRepository(db);
+
+        late String novelId;
+        late String chapterId;
+        await tester.runAsync(() async {
+          novelId = await repo.createBlankNovel(title: '编辑器选文风测试');
+          final vols = await db.getVolumes(novelId);
+          final chs = await db.getChaptersByVolume(vols.first.id);
+          chapterId = chs.first.id;
+        });
+
+        final provider = ProviderRecord(
+          id: 'prov-test',
+          name: '测试模型',
+          baseUrl: 'https://example.com/v1',
+          apiKeyId: 'k-test',
+          modelName: 'deepseek-v4.1-flash',
+          temperature: 0.7,
+          maxTokens: 4096,
+          contextBudgetChars: 64000,
+          isDefault: true,
+          createdAt: DateTime(2026, 12, 1),
+        );
+
+        final errors = <FlutterErrorDetails>[];
+        final prevOnError = FlutterError.onError;
+        FlutterError.onError = (d) => errors.add(d);
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                appDatabaseProvider.overrideWithValue(db),
+                blobStoreProvider.overrideWithValue(blobs),
+                apiKeyVaultProvider.overrideWithValue(vault),
+                providersStreamProvider.overrideWith(
+                  (_) => Stream.value([provider]),
+                ),
+                defaultProviderProvider.overrideWithValue(provider),
+              ],
+              child: MaterialApp(
+                theme: AppThemeBuilder.build(
+                  const Color(0xFF4F6BFF),
+                  Brightness.light,
+                  platform: TargetPlatform.iOS,
+                ),
+                home: Scaffold(
+                  body: ChapterEditorWidget(
+                    novelId: novelId,
+                    chapterId: chapterId,
+                  ),
+                ),
+              ),
+            ),
+          );
           await pumpTicks(tester, rounds: 5);
 
-          final rowsAfterFirst = await tester.runAsync(
-            () => db.getStyleProfiles(),
-          );
-          expect(rowsAfterFirst!.length, 10);
+          await tester.ensureVisible(find.byTooltip('会话文风'));
+          await tester.pump();
+          await tester.tap(find.byTooltip('会话文风'));
+          await pumpTicks(tester, rounds: 4);
+          await tester.pump(const Duration(milliseconds: 300));
+
+          expect(find.text('番茄自然网文（内置）'), findsOneWidget);
           expect(find.text('番茄轻喜反差流（融合主力）'), findsOneWidget);
 
-          // 通过 PopupMenu 再打开并重复导入一次，验证幂等更新不重复新建
-          await tester.tap(find.byTooltip('预设与导入导出'));
-          await pumpTicks(tester, rounds: 2);
-          await tester.tap(find.text('内置精选文风（10 套）'));
-          await pumpTicks(tester, rounds: 2);
-          expect(find.text('番茄轻喜反差流（融合主力）（已导入）'), findsOneWidget);
-          await tester.tap(find.text('导入所选 (10)'));
+          // 选中一个内置文风用于本次写作会话
+          await tester.tap(find.text('番茄轻喜反差流（融合主力）'));
           await pumpTicks(tester, rounds: 4);
+          await tester.pump(const Duration(milliseconds: 300));
 
-          final rowsAfterSecond = await tester.runAsync(
-            () => db.getStyleProfiles(),
+          // 再次打开确认勾选标记已落在所选内置文风上
+          await tester.ensureVisible(find.byTooltip('会话文风'));
+          await tester.pump();
+          await tester.tap(find.byTooltip('会话文风'));
+          await pumpTicks(tester, rounds: 4);
+          await tester.pump(const Duration(milliseconds: 300));
+          final tile = find.ancestor(
+            of: find.text('番茄轻喜反差流（融合主力）'),
+            matching: find.byType(ListTile),
           );
-          expect(rowsAfterSecond!.length, 10);
+          expect(
+            find.descendant(of: tile, matching: find.byIcon(Icons.check)),
+            findsOneWidget,
+          );
+          await tester.tap(find.text('番茄轻喜反差流（融合主力）'));
+          await pumpTicks(tester, rounds: 3);
+          await tester.pump(const Duration(milliseconds: 300));
 
           await tester.pumpWidget(const SizedBox.shrink());
           await tester.pump(const Duration(milliseconds: 50));

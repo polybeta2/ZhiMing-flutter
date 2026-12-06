@@ -11,6 +11,7 @@ import '../../domain/models/style_models.dart';
 import '../../domain/source/continuation_context.dart';
 import '../../domain/source/novel_text_cleaner.dart';
 import '../../domain/source/source_time_window.dart';
+import '../../domain/style/builtin_style_presets.dart';
 import '../../domain/style/style_card_renderer.dart';
 import '../../domain/style/style_chapter_sampler.dart';
 
@@ -23,14 +24,8 @@ class SourceAndStyleBridge {
 
   Future<StyleProfileData?> loadStyleProfile(String? id) async {
     if (id == null || id.isEmpty) return null;
-    final rows = await db.watchStyleProfiles().first;
-    final row = rows.where((r) => r.id == id).firstOrNull;
-    if (row == null) return null;
-    try {
-      return StyleProfileData.fromJson(jsonDecode(row.payloadJson));
-    } catch (_) {
-      return null;
-    }
+    final rows = await db.getStyleProfiles();
+    return BuiltInStylePresets.resolveById(id, rows);
   }
 
   Future<String?> resolveStyleCard(

@@ -28,6 +28,7 @@ import '../../core/widgets/streaming_status_chip.dart';
 import '../../core/widgets/thinking_process_card.dart';
 import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/novel_domain.dart';
+import '../../domain/style/builtin_style_presets.dart';
 import '../../domain/writing/chapter_ledger.dart';
 import '../../domain/writing/context_builder.dart';
 import '../../domain/writing/draft_candidates.dart';
@@ -1968,44 +1969,114 @@ class _ChapterEditorWidgetState extends ConsumerState<ChapterEditorWidget> {
   // ---- 会话内文风选择 ----
 
   Future<void> _openSessionStylePicker() async {
-    final profiles = await ref.read(appDatabaseProvider).getStyleProfiles();
+    final rows = await ref.read(appDatabaseProvider).getStyleProfiles();
+    final profiles = BuiltInStylePresets.mergeWithDbRows(rows);
+    final customProfiles = profiles
+        .where((p) => !BuiltInStylePresets.isBuiltInId(p.id))
+        .toList();
+    final byId = {for (final p in profiles) p.id: p};
     if (!mounted) return;
     final picked = await showModalBottomSheet<SessionStyleMode>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.all(AppTokens.s3),
-          children: [
-            ListTile(
-              title: const Text('跟随本书绑定文风'),
-              trailing: _sessionStyle is FollowBookStyle
-                  ? const Icon(Icons.check)
-                  : null,
-              onTap: () => Navigator.of(ctx).pop(const FollowBookStyle()),
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(ctx).height * 0.72,
             ),
-            ListTile(
-              title: const Text('本次会话暂时关闭文风'),
-              trailing: _sessionStyle is OffSessionStyle
-                  ? const Icon(Icons.check)
-                  : null,
-              onTap: () => Navigator.of(ctx).pop(const OffSessionStyle()),
+            child: ListView(
+              shrinkWrap: true,
+              padding: const EdgeInsets.all(AppTokens.s3),
+              children: [
+                ListTile(
+                  title: const Text('跟随本书绑定文风'),
+                  trailing: _sessionStyle is FollowBookStyle
+                      ? const Icon(Icons.check)
+                      : null,
+                  onTap: () => Navigator.of(ctx).pop(const FollowBookStyle()),
+                ),
+                ListTile(
+                  title: const Text('本次会话暂时关闭文风'),
+                  trailing: _sessionStyle is OffSessionStyle
+                      ? const Icon(Icons.check)
+                      : null,
+                  onTap: () => Navigator.of(ctx).pop(const OffSessionStyle()),
+                ),
+                if (customProfiles.isNotEmpty) ...[
+                  const Divider(),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 4,
+                    ),
+                    child: Text(
+                      '我的文风',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+                  for (final p in customProfiles)
+                    ListTile(
+                      title: Text(p.name),
+                      subtitle: const Text('临时指定（不改变本书默认绑定）'),
+                      trailing:
+                          _sessionStyle is CustomSessionStyle &&
+                              (_sessionStyle as CustomSessionStyle).profileId ==
+                                  p.id
+                          ? const Icon(Icons.check)
+                          : null,
+                      onTap: () =>
+                          Navigator.of(ctx).pop(CustomSessionStyle(p.id)),
+                    ),
+                ],
+                const Divider(),
+                for (final cat in BuiltInStylePresets.categories) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      '$cat（内置）',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: cs.primary,
+                      ),
+                    ),
+                  ),
+                  for (final spec
+                      in BuiltInStylePresets.all.where(
+                        (s) => s.category == cat,
+                      ))
+                    ListTile(
+                      title: Text(byId[spec.id]?.name ?? spec.name),
+                      subtitle: Text(
+                        spec.subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing:
+                          _sessionStyle is CustomSessionStyle &&
+                              (_sessionStyle as CustomSessionStyle).profileId ==
+                                  spec.id
+                          ? const Icon(Icons.check)
+                          : null,
+                      onTap: () =>
+                          Navigator.of(ctx).pop(CustomSessionStyle(spec.id)),
+                    ),
+                ],
+              ],
             ),
-            if (profiles.isNotEmpty) const Divider(),
-            for (final p in profiles)
-              ListTile(
-                title: Text(p.name),
-                subtitle: const Text('临时指定（不改变本书默认绑定）'),
-                trailing:
-                    _sessionStyle is CustomSessionStyle &&
-                        (_sessionStyle as CustomSessionStyle).profileId == p.id
-                    ? const Icon(Icons.check)
-                    : null,
-                onTap: () => Navigator.of(ctx).pop(CustomSessionStyle(p.id)),
-              ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
     if (picked != null) setState(() => _sessionStyle = picked);
   }

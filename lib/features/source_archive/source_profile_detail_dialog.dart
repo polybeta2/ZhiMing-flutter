@@ -9,6 +9,7 @@ import '../../core/widgets/character_graph_canvas.dart';
 import '../../core/widgets/story_timeline_view.dart';
 import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/source_profile_models.dart';
+import '../../domain/style/builtin_style_presets.dart';
 import 'source_injection_helper.dart';
 
 /// 原作档案详情编辑器：人物 / 时间线 / 世界观 / 续写伏笔 四视图 + 文风绑定 + 一键建同人/续写。
@@ -67,10 +68,11 @@ class _SourceProfileDetailDialogState
   }
 
   Future<void> _pickStyle() async {
-    final styles = await ref
+    final rows = await ref
         .read(appDatabaseProvider)
         .watchStyleProfiles()
         .first;
+    final styles = BuiltInStylePresets.mergeWithDbRows(rows);
     if (!mounted) return;
     final picked = await showDialog<String?>(
       context: context,
@@ -90,7 +92,11 @@ class _SourceProfileDetailDialogState
               ),
               for (final s in styles)
                 ListTile(
-                  title: Text(s.name),
+                  title: Text(
+                    BuiltInStylePresets.isBuiltInId(s.id)
+                        ? '【内置】${s.name}'
+                        : s.name,
+                  ),
                   trailing: _profile.styleProfileId == s.id
                       ? const Icon(Icons.check)
                       : null,
@@ -116,10 +122,11 @@ class _SourceProfileDetailDialogState
   }
 
   Future<void> _createFanfic() async {
-    final styles = await ref
+    final rows = await ref
         .read(appDatabaseProvider)
         .watchStyleProfiles()
         .first;
+    final styles = BuiltInStylePresets.mergeWithDbRows(rows);
     if (!mounted) return;
     String? chosenStyleId = _profile.styleProfileId;
 
@@ -137,12 +144,24 @@ class _SourceProfileDetailDialogState
                 const Text('创建后将进入立项澄清阶段，确认同人遵守度（严格原作线 / IF 线 / 仅借设定）。'),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String?>(
-                  initialValue: chosenStyleId,
+                  isExpanded: true,
+                  initialValue: styles.any((s) => s.id == chosenStyleId)
+                      ? chosenStyleId
+                      : null,
                   decoration: const InputDecoration(labelText: '继承或切换文风（可选）'),
                   items: [
                     const DropdownMenuItem(value: null, child: Text('不启用文风卡')),
                     ...styles.map(
-                      (s) => DropdownMenuItem(value: s.id, child: Text(s.name)),
+                      (s) => DropdownMenuItem(
+                        value: s.id,
+                        child: Text(
+                          BuiltInStylePresets.isBuiltInId(s.id)
+                              ? '【内置】${s.name}'
+                              : s.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
                     ),
                   ],
                   onChanged: (v) => setLocal(() => chosenStyleId = v),

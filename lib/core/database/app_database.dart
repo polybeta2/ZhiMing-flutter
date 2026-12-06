@@ -467,6 +467,11 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
+  /// 重置内置文风的本地覆写记录（仅删除覆写行，不解绑已引用该内置 ID 的作品）。
+  Future<void> resetBuiltInStyleOverride(String profileId) {
+    return (delete(styleProfiles)..where((t) => t.id.equals(profileId))).go();
+  }
+
   // ---- Source Profiles & Scan Checkpoints ----
 
   Stream<List<SourceProfile>> watchSourceProfiles() {
