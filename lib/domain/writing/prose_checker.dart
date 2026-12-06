@@ -85,6 +85,11 @@ abstract final class ProseChecker {
   static final RegExp _xLeXActionRe = RegExp(
     r'(顿了顿|挑了挑眉|抿了抿唇|眨了眨眼|扯了扯嘴角|眯了眯眼|舔了舔唇|勾了勾唇)',
   );
+  static final RegExp _roboticDialogueTagRe = RegExp(
+    r'(淡淡|冷冷|沉声|轻声|平静|缓缓|微微一笑|漫不经心|面无表情|不紧不慢|嘴角微扬)[地]?(道|说道|开口道|问|问道|笑道|冷笑道)',
+  );
+  static final RegExp _repeatedExclRe = RegExp(r'[！!]{2,}');
+  static final RegExp _singleExclRe = RegExp(r'[！!]');
   static final RegExp _leRe = RegExp('了');
 
   static List<String> reportLines(String text, {int maxLines = 8}) {
@@ -271,6 +276,61 @@ abstract final class ProseChecker {
         ProseIssue(
           rule: '「了」密度偏高',
           detail: '占比 ${(density * 100).toStringAsFixed(1)}%，部分可改为完成态描述或直接动词',
+        ),
+      );
+    }
+
+    final paras = trimmed
+        .split(RegExp(r'\r?\n+'))
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList();
+    if (paras.isNotEmpty) {
+      final longParas = paras.where((p) => p.length >= 160).length;
+      final extremeLongParas = paras.where((p) => p.length >= 220).length;
+      final avgParaLen =
+          paras.fold<int>(0, (a, p) => a + p.length) / paras.length;
+      if (paras.length == 1 && trimmed.length >= 220) {
+        issues.add(
+          ProseIssue(
+            rule: '砖块段落',
+            detail: '单段长达 ${trimmed.length} 字，建议按动作节拍与对白拆段，留出阅读呼吸感',
+          ),
+        );
+      } else if (extremeLongParas >= 1 ||
+          (paras.length >= 2 && avgParaLen >= 110 && longParas >= 2) ||
+          longParas >= 3) {
+        issues.add(
+          ProseIssue(
+            rule: '砖块段落',
+            detail:
+                '存在 $longParas 段超长段落（均段约 ${avgParaLen.round()} 字），建议按动作节拍与对白拆段，留出阅读呼吸感',
+          ),
+        );
+      }
+    }
+
+    final roboticTags = _roboticDialogueTagRe.allMatches(text).length;
+    if (roboticTags >= 3) {
+      issues.add(
+        ProseIssue(
+          rule: '机械说话标签',
+          detail: '「淡淡道/沉声道」类模板说话标签出现 $roboticTags 次，连续对白建议改为裸对话抛接或用具体动作替代',
+        ),
+      );
+    }
+
+    final bursts = _repeatedExclRe.allMatches(text).length;
+    final exclCount = _singleExclRe.allMatches(text).length;
+    final exclPer1k = exclCount / math.max(trimmed.length, 1) * 1000.0;
+    if (bursts >= 2 ||
+        (trimmed.length >= 200 && exclCount >= 6 && exclPer1k > 12.0)) {
+      issues.add(
+        ProseIssue(
+          rule: '感叹号过密',
+          detail: bursts >= 2
+              ? '出现 $bursts 处连串感叹号，易显浮躁喊麦，建议改为克制句号或动作留白'
+              : '感叹号偏密（约 ${exclPer1k.toStringAsFixed(1)}/千字），建议改用停顿、反问或动作留白承接情绪',
         ),
       );
     }

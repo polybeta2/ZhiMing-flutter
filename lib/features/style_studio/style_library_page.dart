@@ -26,6 +26,7 @@ import '../../core/widgets/streaming_status_chip.dart';
 import '../../core/widgets/thinking_process_card.dart';
 import '../../core/widgets/zm_widgets.dart';
 import '../../domain/models/style_models.dart';
+import '../../domain/style/builtin_style_presets.dart';
 import '../../domain/style/style_card_renderer.dart';
 import '../../domain/style/style_distillation_service.dart';
 
@@ -235,6 +236,182 @@ class StyleLibraryPage extends ConsumerWidget {
     nameCtrl.dispose();
   }
 
+  Future<void> _openBuiltInPresets(
+    BuildContext context,
+    WidgetRef ref,
+    List<StyleProfileData> existingProfiles,
+  ) async {
+    final existingIds = existingProfiles.map((p) => p.id).toSet();
+    final presets = BuiltInStylePresets.all;
+    final notImported = presets
+        .where((s) => !existingIds.contains(s.id))
+        .map((s) => s.id)
+        .toSet();
+    final selectedIds = notImported.isNotEmpty
+        ? notImported
+        : presets.map((s) => s.id).toSet();
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setModal) {
+          final cs = Theme.of(ctx).colorScheme;
+          return AlertDialog(
+            title: const Text('导入内置精选文风'),
+            content: SizedBox(
+              width: 500,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 420),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '融合番茄自然网文、起点万订名作与文学经典机制，零 Token 即刻绑定，导入后可自由编辑或按层融合。',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      children: [
+                        ActionChip(
+                          label: const Text('全选'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => setModal(() {
+                            selectedIds.addAll(presets.map((s) => s.id));
+                          }),
+                        ),
+                        ActionChip(
+                          label: const Text('清空'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: () => setModal(selectedIds.clear),
+                        ),
+                        if (notImported.isNotEmpty &&
+                            notImported.length < presets.length)
+                          ActionChip(
+                            label: Text('仅选未导入 (${notImported.length})'),
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => setModal(() {
+                              selectedIds
+                                ..clear()
+                                ..addAll(notImported);
+                            }),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            for (final cat in BuiltInStylePresets.categories)
+                              ...() {
+                                final group = presets
+                                    .where((s) => s.category == cat)
+                                    .toList();
+                                if (group.isEmpty) return const <Widget>[];
+                                return [
+                                  Padding(
+                                    padding: const EdgeInsets.only(
+                                      top: 8,
+                                      bottom: 2,
+                                    ),
+                                    child: Text(
+                                      '$cat（${group.length} 套）',
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w700,
+                                        color: cs.primary,
+                                      ),
+                                    ),
+                                  ),
+                                  for (final spec in group)
+                                    CheckboxListTile(
+                                      dense: true,
+                                      contentPadding: EdgeInsets.zero,
+                                      controlAffinity:
+                                          ListTileControlAffinity.leading,
+                                      value: selectedIds.contains(spec.id),
+                                      title: Text(
+                                        existingIds.contains(spec.id)
+                                            ? '${spec.name}（已导入）'
+                                            : spec.name,
+                                        style: const TextStyle(
+                                          fontSize: 14,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        '${spec.subtitle}\n适用：${spec.bestFor}',
+                                        style: const TextStyle(fontSize: 12),
+                                      ),
+                                      onChanged: (checked) => setModal(() {
+                                        if (checked == true) {
+                                          selectedIds.add(spec.id);
+                                        } else {
+                                          selectedIds.remove(spec.id);
+                                        }
+                                      }),
+                                    ),
+                                ];
+                              }(),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: selectedIds.isEmpty
+                    ? null
+                    : () => Navigator.of(ctx).pop(true),
+                child: Text('导入所选 (${selectedIds.length})'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (ok != true || selectedIds.isEmpty) return;
+    final db = ref.read(appDatabaseProvider);
+    var added = 0;
+    var updated = 0;
+    for (final spec in presets) {
+      if (!selectedIds.contains(spec.id)) continue;
+      final profile = spec.build();
+      if (existingIds.contains(profile.id)) {
+        updated++;
+      } else {
+        added++;
+      }
+      await db.upsertStyleProfile(
+        StyleProfilesCompanion.insert(
+          id: profile.id,
+          name: profile.name,
+          payloadJson: profile.toJsonString(),
+          updatedAt: DateTime.now(),
+        ),
+      );
+    }
+    if (context.mounted) {
+      showZmSnackBar(
+        context,
+        '已导入内置文风：新增 $added 份${updated > 0 ? '，更新 $updated 份' : ''}',
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final db = ref.watch(appDatabaseProvider);
@@ -253,6 +430,13 @@ class StyleLibraryPage extends ConsumerWidget {
           appBar: AppBar(
             title: const Text('文风库'),
             actions: [
+              if (MediaQuery.sizeOf(context).width >= 430)
+                IconButton(
+                  tooltip: '内置精选文风',
+                  icon: const Icon(Icons.auto_awesome_outlined),
+                  onPressed: () =>
+                      _openBuiltInPresets(context, ref, profiles),
+                ),
               if (profiles.length >= 2)
                 IconButton(
                   tooltip: '多档案按层融合',
@@ -260,13 +444,26 @@ class StyleLibraryPage extends ConsumerWidget {
                   onPressed: () => _openFusion(context, ref, profiles),
                 ),
               PopupMenuButton<String>(
-                tooltip: '导入 / 导出',
+                tooltip: '预设与导入导出',
                 onSelected: (v) {
+                  if (v == 'presets') {
+                    _openBuiltInPresets(context, ref, profiles);
+                  }
                   if (v == 'import') _importJson(context, ref);
                   if (v == 'export') _exportJson(context, profiles);
                 },
-                itemBuilder: (_) => const [
+                itemBuilder: (_) => [
                   PopupMenuItem(
+                    value: 'presets',
+                    child: ListTile(
+                      dense: true,
+                      leading: const Icon(Icons.auto_awesome_outlined),
+                      title: Text(
+                        '内置精选文风（${BuiltInStylePresets.all.length} 套）',
+                      ),
+                    ),
+                  ),
+                  const PopupMenuItem(
                     value: 'import',
                     child: ListTile(
                       dense: true,
@@ -274,7 +471,7 @@ class StyleLibraryPage extends ConsumerWidget {
                       title: Text('导入 JSON 档案'),
                     ),
                   ),
-                  PopupMenuItem(
+                  const PopupMenuItem(
                     value: 'export',
                     child: ListTile(
                       dense: true,
@@ -297,11 +494,26 @@ class StyleLibraryPage extends ConsumerWidget {
                   icon: Icons.text_format_rounded,
                   title: '还没有文风档案',
                   description:
-                      '导入小说样本（支持粘贴、txt 文件或书库已有作品），AI 自动蒸馏七层语言机制与反 AI 味风格卡，跨书复用。',
-                  action: FilledButton.icon(
-                    onPressed: () => _openDistill(context),
-                    icon: const Icon(Icons.science_outlined),
-                    label: const Text('开始蒸馏第一份文风'),
+                      '导入内置精选网文预设即可零 Token 起步，或导入小说样本由 AI 蒸馏七层语言机制与反 AI 味风格卡，支持按层融合跨书复用。',
+                  action: Wrap(
+                    spacing: 10,
+                    runSpacing: 8,
+                    alignment: WrapAlignment.center,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: () =>
+                            _openBuiltInPresets(context, ref, profiles),
+                        icon: const Icon(Icons.auto_awesome_outlined),
+                        label: Text(
+                          '导入精选文风（${BuiltInStylePresets.all.length} 套）',
+                        ),
+                      ),
+                      OutlinedButton.icon(
+                        onPressed: () => _openDistill(context),
+                        icon: const Icon(Icons.science_outlined),
+                        label: const Text('自行蒸馏文风'),
+                      ),
+                    ],
                   ),
                 )
               : Center(

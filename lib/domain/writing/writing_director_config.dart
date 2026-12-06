@@ -28,7 +28,7 @@ enum ProseCameraMode {
   webNovelNatural(
     key: 'web_novel_natural',
     label: '网文自然流',
-    description: '现代白话短平快节奏，多动词与对话推进，少播音腔与四字成语堆砌，爽点与钩子干脆利落。',
+    description: '轻段呼吸换行、高裸对话接球、自由间接短评吐槽，少播音腔与感叹号喊麦，反差与爽点干脆利落。',
   );
 
   const ProseCameraMode({
